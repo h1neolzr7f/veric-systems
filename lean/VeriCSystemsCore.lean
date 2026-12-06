@@ -1,6 +1,6 @@
 /-
   VeriCSystemsCore.lean — Zero-Dependency Lean 4.36 Core Invariant & Bugfix Proofs
-  for `veric-systems` v1.1 (C99+SIMD implementations of 9 SOTA systems papers).
+  for `veric-systems` v1.3 (C99+SIMD implementations of 10 SOTA systems papers).
 
   Verifies unconditionally under standard Lean axioms (zero `sorry`, zero `admit`,
   zero `native_decide`, zero `bv_decide`, zero custom axioms, zero Mathlib dependency):
@@ -22,6 +22,10 @@
        `n`-byte words (zero `bv_decide` / `native_decide`) & Mycroft counterexample
     9. Ozaki Scheme II exact centered multi-modulus CRT uniqueness & sharp `K_max`
        overflow-free INT8-as-FP64 dot-product certificate (arXiv:2606.29129)
+   10. E-graph 5-op De Morgan SWAR zero-lane equivalence (`~(((x | hi) - lo) | x) & hi`)
+   11. CS-PQ (`arXiv:2605.25521`) squared-distance decomposition, ranking-oriented
+       sorted-distance rewriting exactness, and non-negative ADC partial-sum
+       monotonicity & zero-false-negative early-termination soundness
 
   Attribution: Original algorithms by the respective paper authors; formal errata
   inspired by Google DeepMind `formal-papers`. All proofs below are self-contained.
@@ -825,5 +829,176 @@ theorem ozaki_fp64_8mod_range_witness :
   dsimp only
   refine ⟨rfl, ?_, by decide, by decide⟩
   simp [PairwiseCoprimePos, Nat.Coprime]
+
+/-! ### 10. E-Graph 5-Op De Morgan Borrow-Free SWAR Equivalence -/
+
+/-- E-graph 5-op borrow-free 16-bit SWAR zero-lane detector:
+    `~(((x | hi) - lo) | x) & hi` (5 portable ALU ops, 4 BMI1 `andn` ops). -/
+def cuckooExactMask16Egraph (x : BitVec 64) : BitVec 64 :=
+  (~~~(((x ||| swarHi16) - swarLo16) ||| x)) &&& swarHi16
+
+/-- E-graph 5-op borrow-free 8-bit SWAR zero-byte detector. -/
+def repairedSwar64Egraph (x : BitVec 64) : BitVec 64 :=
+  (~~~(((x ||| swarHi8) - swarLo8) ||| x)) &&& swarHi8
+
+/-- Unconditional bitwise De Morgan equivalence for ALL `x, lo, hi : BitVec 64`:
+    `~(((x | hi) - lo) | x) & hi = ~((x | hi) - lo) & (~x) & hi`. -/
+theorem swar_egraph_5op_equiv (x lo hi : BitVec 64) :
+    (~~~(((x ||| hi) - lo) ||| x)) &&& hi =
+    (~~~((x ||| hi) - lo)) &&& (~~~x) &&& hi := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i
+  by_cases h : i < 64
+  · simp [h, Bool.not_or]
+  · simp [h]
+
+/-- Bit-exact equivalence of 5-op E-graph Cuckoo 16-bit SWAR mask with 6-op form. -/
+theorem cuckooExactMask16_egraph_eq (x : BitVec 64) :
+    cuckooExactMask16Egraph x = cuckooExactMask16 x :=
+  swar_egraph_5op_equiv x swarLo16 swarHi16
+
+/-- Universal 64-bit zero-borrow exactness of the 5-op E-graph 8-bit SWAR detector. -/
+theorem repairedSwar64_egraph_exact (x : BitVec 64) (k : Fin 8) :
+    (repairedSwar64Egraph x).getLsbD (8 * k.val + 7) = decide (byteOf x.toNat k.val = 0) := by
+  have heq : repairedSwar64Egraph x = repairedSwar64 x :=
+    swar_egraph_5op_equiv x swarLo8 swarHi8
+  rw [heq]
+  exact repairedSwar64_exact x k
+
+/-! ### 11. CS-PQ Squared-Distance Rewriting & ADC Partial-Sum Monotonicity (`arXiv:2605.25521`) -/
+
+/-- Squared Euclidean distance `∑_{i<d} (x_i - c_i)^2` in exact integer arithmetic. -/
+def cspqSqDist (d : Nat) (x c : Fin d → Int) : Int :=
+  sumFin d (fun i => (x i - c i) * (x i - c i))
+
+/-- Squared L2 norm `∑_{i<d} v_i^2`. -/
+def cspqNormSq (d : Nat) (v : Fin d → Int) : Int :=
+  sumFin d (fun i => v i * v i)
+
+/-- Inner product `∑_{i<d} x_i * c_i`. -/
+def cspqDot (d : Nat) (x c : Fin d → Int) : Int :=
+  sumFin d (fun i => x i * c i)
+
+/-- Ranking-oriented CS-PQ score `||c||^2 - 2 <x, c>` (drops query-only `||x||^2`). -/
+def cspqRankScore (d : Nat) (x c : Fin d → Int) : Int :=
+  cspqNormSq d c - 2 * cspqDot d x c
+
+/-- Exact CS-PQ squared-distance decomposition:
+    `||x - c||^2 = ||x||^2 + ||c||^2 - 2 <x, c>` for arbitrary dimension `d`. -/
+theorem cspq_sqDist_decomp (d : Nat) (x c : Fin d → Int) :
+    cspqSqDist d x c = cspqNormSq d x + cspqNormSq d c - 2 * cspqDot d x c := by
+  induction d with
+  | zero =>
+    simp [cspqSqDist, cspqNormSq, cspqDot, sumFin]
+  | succ k ih =>
+    unfold cspqSqDist cspqNormSq cspqDot sumFin
+    dsimp only
+    have hprev := ih (fun i => x i.castSucc) (fun i => c i.castSucc)
+    unfold cspqSqDist cspqNormSq cspqDot at hprev
+    have hlast : (x ⟨k, Nat.lt_succ_self k⟩ - c ⟨k, Nat.lt_succ_self k⟩) *
+                 (x ⟨k, Nat.lt_succ_self k⟩ - c ⟨k, Nat.lt_succ_self k⟩) =
+                 x ⟨k, Nat.lt_succ_self k⟩ * x ⟨k, Nat.lt_succ_self k⟩ +
+                 c ⟨k, Nat.lt_succ_self k⟩ * c ⟨k, Nat.lt_succ_self k⟩ -
+                 2 * (x ⟨k, Nat.lt_succ_self k⟩ * c ⟨k, Nat.lt_succ_self k⟩) := by
+      grind
+    grind
+
+/-- Non-negativity of squared L2 distance: `0 ≤ ||x - c||^2`. -/
+theorem cspq_sqDist_nonneg (d : Nat) (x c : Fin d → Int) :
+    0 ≤ cspqSqDist d x c := by
+  induction d with
+  | zero =>
+    simp [cspqSqDist, sumFin]
+  | succ k ih =>
+    unfold cspqSqDist sumFin
+    dsimp only
+    have hprev := ih (fun i => x i.castSucc) (fun i => c i.castSucc)
+    unfold cspqSqDist at hprev
+    dsimp only at hprev
+    have hsq : 0 ≤ (x ⟨k, Nat.lt_succ_self k⟩ - c ⟨k, Nat.lt_succ_self k⟩) *
+                   (x ⟨k, Nat.lt_succ_self k⟩ - c ⟨k, Nat.lt_succ_self k⟩) := by
+      generalize (x ⟨k, Nat.lt_succ_self k⟩ - c ⟨k, Nat.lt_succ_self k⟩) = z
+      cases z with
+      | ofNat n => exact Int.natCast_nonneg (n * n)
+      | negSucc n =>
+        change 0 ≤ (Int.negSucc n) * (Int.negSucc n)
+        rw [Int.negSucc_mul_negSucc]
+        exact Int.natCast_nonneg ((n + 1) * (n + 1))
+    omega
+
+/-- Ranking-oriented sorted-distance rewriting exactness (weak order):
+    comparing `||x - c1||^2 ≤ ||x - c2||^2` is equivalent to comparing
+    `||c1||^2 - 2<x, c1> ≤ ||c2||^2 - 2<x, c2>` (independent of `||x||^2`). -/
+theorem cspq_rankScore_order_equiv (d : Nat) (x c1 c2 : Fin d → Int) :
+    cspqSqDist d x c1 ≤ cspqSqDist d x c2 ↔
+    cspqRankScore d x c1 ≤ cspqRankScore d x c2 := by
+  rw [cspq_sqDist_decomp d x c1, cspq_sqDist_decomp d x c2]
+  unfold cspqRankScore
+  omega
+
+/-- Ranking-oriented sorted-distance rewriting exactness (strict order / argmin):
+    ensures deterministic lowest-index tie-breaking is preserved identically. -/
+theorem cspq_rankScore_strict_equiv (d : Nat) (x c1 c2 : Fin d → Int) :
+    cspqSqDist d x c1 < cspqSqDist d x c2 ↔
+    cspqRankScore d x c1 < cspqRankScore d x c2 := by
+  rw [cspq_sqDist_decomp d x c1, cspq_sqDist_decomp d x c2]
+  unfold cspqRankScore
+  omega
+
+/-- Prefix sum of the first `p` subspace ADC LUT distances (`p ≤ M`). -/
+def cspqPrefixSum (M : Nat) (lut : Fin M → Int) : (p : Nat) → p ≤ M → Int
+  | 0, _ => 0
+  | p + 1, hp =>
+    cspqPrefixSum M lut p (Nat.le_of_succ_le hp) + lut ⟨p, hp⟩
+
+/-- Non-negative ADC partial-sum monotonicity:
+    when every subspace LUT entry is non-negative (`∀ m, 0 ≤ lut m`),
+    partial sums are monotonically non-decreasing (`p ≤ q → S_p ≤ S_q`). -/
+theorem cspq_adc_partial_sum_monotone (M : Nat) (lut : Fin M → Int)
+    (hnn : ∀ m : Fin M, 0 ≤ lut m) :
+    ∀ (p q : Nat) (hp : p ≤ M) (hq : q ≤ M), p ≤ q →
+      cspqPrefixSum M lut p hp ≤ cspqPrefixSum M lut q hq := by
+  intro p q hp hq hpq
+  induction q with
+  | zero =>
+    have hp0 : p = 0 := by omega
+    subst hp0
+    exact Int.le_refl _
+  | succ q' ih =>
+    by_cases heq : p = q' + 1
+    · subst heq
+      exact Int.le_refl _
+    · have hpq' : p ≤ q' := by omega
+      have hq'le : q' ≤ M := Nat.le_of_succ_le hq
+      have hstep : cspqPrefixSum M lut p hp ≤ cspqPrefixSum M lut q' hq'le :=
+        ih hq'le hpq'
+      have hterm : 0 ≤ lut ⟨q', hq⟩ := hnn ⟨q', hq⟩
+      simp only [cspqPrefixSum]
+      omega
+
+/-- Exact early-termination soundness (zero false negatives):
+    if `∀ m, 0 ≤ lut m` and the prefix sum after `p ≤ M` subspaces strictly
+    exceeds `threshold`, then the full `M`-subspace ADC distance strictly
+    exceeds `threshold`, so pruning at subspace `p` never drops a true neighbor. -/
+theorem cspq_adc_early_termination_sound (M : Nat) (lut : Fin M → Int)
+    (hnn : ∀ m : Fin M, 0 ≤ lut m)
+    (p : Nat) (hp : p ≤ M) (threshold : Int)
+    (hprune : threshold < cspqPrefixSum M lut p hp) :
+    threshold < cspqPrefixSum M lut M (Nat.le_refl M) := by
+  have hmono := cspq_adc_partial_sum_monotone M lut hnn p M hp (Nat.le_refl M) hp
+  omega
+
+/-- Product Quantization subspace additivity: when `lut m = ||q_m - c_m||^2`,
+    every subspace term is non-negative, so full ADC partial-sum pruning is
+    unconditionally sound for every PQ codebook and query. -/
+theorem cspq_pq_lut_early_termination_sound (M ds : Nat)
+    (q c : Fin M → Fin ds → Int)
+    (p : Nat) (hp : p ≤ M) (threshold : Int)
+    (hprune : threshold < cspqPrefixSum M (fun m => cspqSqDist ds (q m) (c m)) p hp) :
+    threshold < cspqPrefixSum M (fun m => cspqSqDist ds (q m) (c m)) M (Nat.le_refl M) :=
+  cspq_adc_early_termination_sound M
+    (fun m => cspqSqDist ds (q m) (c m))
+    (fun m => cspq_sqDist_nonneg ds (q m) (c m))
+    p hp threshold hprune
 
 end VeriCSystems

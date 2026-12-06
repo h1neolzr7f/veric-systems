@@ -15,8 +15,10 @@
  *   1. Cross-slot SWAR borrow bug (§4.3, main.tex:531-532):
  *      The paper's `e = (x - lo) & (~x) & hi` falsely sets lane i's MSB when a lower
  *      lane is 0 (empty) and lane i holds value 1 (valid occupied entry: choice=0,
- *      offset=0, fp=1). Repaired via borrow-free identity:
- *        `e = ~((x | hi) - lo) & (~x) & hi`
+ *      offset=0, fp=1). Repaired via E-graph-optimized 5-op borrow-free identity:
+ *        `e = ~(((x | hi) - lo) | x) & hi`
+ *      (algebraically bit-exact equivalent via De Morgan to `~((x | hi) - lo) & (~x) & hi`,
+ *      reducing 6 ALU ops to 5 portable ops / 4 BMI1 `andn` ops)
  *      which holds with exact per-slot equivalence for all q >= 2 and l * q <= 64.
  *   2. Nonzero offset codomain f2 (§3.1, main.tex:378-379):
  *      Enforces offset in {1, ..., W - 1} (excluding 0), guaranteeing w2 != w1
@@ -63,10 +65,11 @@ static inline uint32_t vs_ck_ctz64(uint64_t x) {
 #endif
 }
 
-/* Repaired borrow-free SWAR zero-lane detector (Papers.arxiv_2505_05847.exactEmptyMask):
+/* Repaired borrow-free SWAR zero-lane detector (Papers.arxiv_2505_05847.exactEmptyMask,
+ * E-graph De Morgan 5-op form: ~(((x | hi) - lo) | x) & hi; compiles to 4 ops with BMI1 andn).
  * Lane i's MSB (bit 16*i + 15) is 1 IFF 16-bit lane i == 0. Zero cross-lane borrows! */
 static inline uint64_t vs_cuckoo_swar_zero_mask16(uint64_t x) {
-    return (~((x | VS_CK_SWAR_HI) - VS_CK_SWAR_LO)) & (~x) & VS_CK_SWAR_HI;
+    return (~(((x | VS_CK_SWAR_HI) - VS_CK_SWAR_LO) | x)) & VS_CK_SWAR_HI;
 }
 
 /* Bug-reproduction helper: paper §4.3 classic SWAR mask `(x - lo) & (~x) & hi`.
@@ -78,7 +81,7 @@ static inline uint64_t vs_cuckoo_swar_zero_mask16_buggy_paper(uint64_t x) {
 
 /* Generic width-parameterized borrow-free zero-lane mask for arbitrary q >= 2, l*q <= 64. */
 static inline uint64_t vs_cuckoo_swar_zero_mask_gen(uint64_t x, uint64_t lo, uint64_t hi) {
-    return (~((x | hi) - lo)) & (~x) & hi;
+    return (~(((x | hi) - lo) | x)) & hi;
 }
 
 /* Broadcast a 16-bit entry across all 4 lanes of a uint64_t window word. */

@@ -1,7 +1,7 @@
 CC       ?= gcc
 LEAN     ?= lean
 CFLAGS   := -std=c99 -O3 -Wall -Wextra -Werror -Iinclude
-SIMDFLAGS := -mavx2 -mbmi2 -mpopcnt
+SIMDFLAGS := -mavx2 -mfma -mbmi -mbmi2 -mpopcnt
 ASANFLAGS := -std=c99 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude
 LDFLAGS  := -lm
 
@@ -17,14 +17,20 @@ $(BUILD_DIR):
 test-portable: $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_portable
 	./$(BUILD_DIR)/test_portable
+	$(CC) $(CFLAGS) tests/test_cspq.c $(LDFLAGS) -o $(BUILD_DIR)/test_cspq_portable
+	./$(BUILD_DIR)/test_cspq_portable
 
 test-simd: $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_simd
 	./$(BUILD_DIR)/test_simd
+	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_cspq.c $(LDFLAGS) -o $(BUILD_DIR)/test_cspq_simd
+	./$(BUILD_DIR)/test_cspq_simd
 
 test-asan: $(BUILD_DIR)
 	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_asan
 	./$(BUILD_DIR)/test_asan
+	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_cspq.c $(LDFLAGS) -o $(BUILD_DIR)/test_cspq_asan
+	./$(BUILD_DIR)/test_cspq_asan
 
 test: test-portable test-simd test-asan
 
@@ -40,7 +46,7 @@ lean:
 	$(LEAN) lean/VeriCSystemsCore.lean
 
 audit:
-	math-harness source-audit lean/VeriCSystemsCore.lean
+	math-harness source-audit --forbid-hash-commands lean/VeriCSystemsCore.lean
 
 clean:
 	rm -rf $(BUILD_DIR)

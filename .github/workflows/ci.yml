@@ -8,7 +8,7 @@ on:
 
 jobs:
   c99-tests:
-    name: C99 Portable, AVX2+BMI2, ASan+UBSan
+    name: C99 Portable, AVX2+FMA+BMI1/2, ASan+UBSan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,7 +16,7 @@ jobs:
       - name: Portable C99 (-Wall -Wextra -Werror)
         run: make test-portable
 
-      - name: AVX2 + BMI2 (-mavx2 -mbmi2 -mpopcnt)
+      - name: AVX2 + FMA + BMI1/2 (-mavx2 -mfma -mbmi -mbmi2 -mpopcnt)
         run: make test-simd
 
       - name: AddressSanitizer + UndefinedBehaviorSanitizer

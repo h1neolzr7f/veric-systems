@@ -1,13 +1,13 @@
 # veric-systems
 
-**v1.2 — Single-Header, Zero-Dependency C99+SIMD Implementations of 9 SOTA Systems Papers — Formally Backed by 41 Lean 4.36 Theorems, Fixing Silent Bugs Across 8 Original Papers, and Stress-Hardened to 2M-Scale Production Workloads.**
+**v1.3 — Single-Header, Zero-Dependency C99+SIMD Implementations of 10 SOTA Systems Papers — Formally Backed by 51 Lean 4.36 Theorems, Fixing Silent Bugs Across 8 Original Papers, and Stress-Hardened to Production Scale.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Standard](https://img.shields.io/badge/C-C99%20%2B%20AVX2%2FBMI2-brightgreen.svg)](#)
-[![Lean](https://img.shields.io/badge/Lean-4.36.0%2041%20Zero--Sorry%20Theorems-purple.svg)](lean/VeriCSystemsCore.lean)
-[![Sanitizers](https://img.shields.io/badge/ASan%20%2B%20UBSan-964%2C233%20Checks%20Pass-success.svg)](tests/test_differential_and_bug_repro.c)
+[![Standard](https://img.shields.io/badge/C-C99%20%2B%20AVX2%2FFMA%2FBMI2-brightgreen.svg)](#)
+[![Lean](https://img.shields.io/badge/Lean-4.36.0%2051%20Zero--Sorry%20Theorems-purple.svg)](lean/VeriCSystemsCore.lean)
+[![Sanitizers](https://img.shields.io/badge/ASan%20%2B%20UBSan-3%2C291%2C253%20Checks%20Pass-success.svg)](tests/test_differential_and_bug_repro.c)
 
-`veric-systems` packages nine state-of-the-art data structures, bit-level systems algorithms, and exact modular scientific kernels (2016–2026) into clean, drop-in, single-header C99 libraries with optional AVX2/BMI2 fast paths and portable C99 fallbacks. Every header compiles cleanly under `gcc -std=c99 -O3 -Wall -Wextra -Werror`, passes **964,233 differential & adversarial assertions** under **AddressSanitizer + UndefinedBehaviorSanitizer**, and is backed by **41 zero-dependency Lean 4.36 theorems** (zero `sorry`, zero `bv_decide`, zero `native_decide`) verifying the repaired algebraic invariants and universal `BitVec 64` bit-parallel proofs.
+`veric-systems` packages ten state-of-the-art data structures, bit-level systems algorithms, vector-search quantization kernels, and exact modular scientific kernels (2016–2026) into clean, drop-in, single-header C99 libraries with optional AVX2/FMA/BMI1/BMI2 fast paths and portable C99 fallbacks. Every header compiles cleanly under `gcc -std=c99 -O3 -Wall -Wextra -Werror`, passes **3,291,253 differential & adversarial assertions** (`964,233` core + `2,327,020` CS-PQ & SWAR) under **AddressSanitizer + UndefinedBehaviorSanitizer**, and is backed by **51 public zero-dependency Lean 4.36 theorems** (53 total with private lemmas; zero `sorry`, zero `bv_decide`, zero `native_decide`) verifying the repaired algebraic invariants, universal `BitVec 64` bit-parallel proofs, and CS-PQ distance-rewriting / early-termination soundness.
 
 > **Scholarly Attribution & Provenance Notice**
 > This repository is an independent open-source C99/SIMD engineering implementation under the Apache-2.0 license. All underlying algorithms belong to their respective original paper authors (listed in full below), and the formal errata & counterexamples that motivated our bug fixes were discovered during the Lean 4 formalizations published by **Google DeepMind `formal-papers`** (under CC BY 4.0 adaptations of the original preprints). No endorsement by or affiliation with the original authors or Google DeepMind is implied.
@@ -16,7 +16,7 @@
 
 ## Included Single-Header Libraries (`include/`)
 
-Drop any single header into your project (or `#include "veric_systems.h"` for all nine):
+Drop any single header into your project (or `#include "veric_systems.h"` for all ten):
 
 | # | Header | Data Structure / Algorithm | Original Paper & Authors |
 |---|---|---|---|
@@ -29,6 +29,7 @@ Drop any single header into your project (or `#include "veric_systems.h"` for al
 | 7 | [`vs_popcount.h`](include/vs_popcount.h) | **Harley-Seal AVX2/SWAR, Muła AVX2 & Lauradoux12** — high-throughput CSA popcount & Jaccard | W. Muła, N. Kurz & D. Lemire, *Faster Population Counts Using AVX2 Instructions*, [arXiv:1611.07612](https://arxiv.org/abs/1611.07612) (2016/2018) |
 | 8 | [`vs_utf8.h`](include/vs_utf8.h) | **Keiser–Lemire SIMD Lookup UTF-8 Validator** — 3-table AVX2 `vpshufb` + ASCII fast path & repaired branchy | J. Keiser & D. Lemire, *Validating UTF-8 In Less Than One Instruction Per Byte*, [arXiv:2010.03090](https://arxiv.org/abs/2010.03090) (2020/2021) |
 | 9 | [`vs_ozaki_crt.h`](include/vs_ozaki_crt.h) | **Ozaki Scheme II Centered CRT & Exact FP64 Dot** — GEMM-amortized INT8 CRT (`M > 2^54`), sharp $K_{\max}$ guard & exact canceling FP64 dot | *Improved Scaling for Fast Mode of Ozaki Scheme II*, [arXiv:2606.29129](https://arxiv.org/abs/2606.29129) (2026) |
+| 10 | [`vs_cspq.h`](include/vs_cspq.h) | **CS-PQ Cache-Friendly SIMD Product Quantization** — sorted-distance rewriting, centroid-parallel AoSoA AVX2 FMA encoding, non-negative LUT & early-exit ADC/Top-$k$ | Y. T. Ma, K. C. Huang, X. K. Jiang, M. L. Wang, X. Yao, R. H. Chen, G. Zhang & Z. L. Shao, *CS-PQ*, [arXiv:2605.25521](https://arxiv.org/abs/2605.25521) (2026) |
 
 ---
 
@@ -42,11 +43,23 @@ Every bug below is **explicitly reproduced on its exact Lean counterexample** (s
 | **O(√n) LSD Radix Sort** (`arXiv:2607.05302`, Alg. 3, 7, §4.2) | 1. Alg. 7 sets `j_out = i_in - sigma` (targeting scratch `T`) instead of `i_in + sigma` (overlaying `A`).<br>2. Alg. 3 compares physical `pi[i]` vs logical index in `P`.<br>3. §4.2 aligns `T` to `2^(q*r)` instead of `2^(q+r)`. | `(n=4, σ=2, b=2)`: Alg. 7 overwrites live block `[20, 21]` with `[10, 11]`. Alignment `(q=2, r=1, T=4)`: `(4>>1) % 4 = 2 ≠ 0`. | Sets `j_out = i_in + sigma`, compares logical `i == P[i_P].logical_idx`, aligns `T` to `2^(q+r)`, preserves `i_in` across swap, handles `i_out == i_in` Lemma 1 end-of-block. |
 | **PtrHash CacheLineEF** (`arXiv:2502.15539`, §3.4) | 128-bit unary upper bitvector overflows silently if a 44-element chunk spans `>= 21,505`. | `v_0 = 255, v_43 = 21760` (span `21,505`) places unary bit at index `128` (out of `[0, 127]`). | `vs_clef_encode_chunk` checks `(v_last >> 8) - base_hi + (cnt - 1) < 128` (`VS_CLEF_ERR_SPAN_OVF`); `vs_clef_t` safely falls back with zero data loss. |
 | **Binary Fuse Filters** (`arXiv:2201.01174`, §2) | Bare 2-universal GF(2)-linear hash family maps key `0` to fingerprint `0` universally (`FPR = 100%` on absent key `0`). | All 256/256 random GF(2) matrices give `h(0) = 0`, colliding with empty/zero XOR sums. | Full nonlinear SplitMix64 mixing + clamped `n = 1` segment length + deterministic zero-retry ZOR 2-core intervention (`arXiv:2602.03525`). |
-| **Windowed Cuckoo SWAR** (`arXiv:2505.05847`, §3.1, §4.3) | 1. Classic SWAR `(x - lo) & (~x) & hi` borrows across lanes when a lower slot is `0` and a higher slot is `1`.<br>2. `f2` codomain `[B-1]` permits offset `0` (`b' = b`). | 16-bit: `0x0001123400010000` falsely flags lane 1 empty. 8-bit: `0x0100` falsely sets bit 15 (1/65,536 pairs; 15.4% under 64-bit stress). | Universal borrow-free identity `~((x \| hi) - lo) & (~x) & hi` (proved for all `BitVec 64` without `bv_decide`) + strictly nonzero `f2 ∈ {1, ..., W-1}` and `fp >= 1`. |
+| **Windowed Cuckoo SWAR** (`arXiv:2505.05847`, §3.1, §4.3) | 1. Classic SWAR `(x - lo) & (~x) & hi` borrows across lanes when a lower slot is `0` and a higher slot is `1`.<br>2. `f2` codomain `[B-1]` permits offset `0` (`b' = b`). | 16-bit: `0x0001123400010000` falsely flags lane 1 empty. 8-bit: `0x0100` falsely sets bit 15 (1/65,536 pairs; 15.4% under 64-bit stress). | Universal borrow-free 5-op E-graph identity `~(((x \| hi) - lo) \| x) & hi` (4 BMI1 `andn` ops; proved bit-exact for all `BitVec 64`) + strictly nonzero `f2 ∈ {1, ..., W-1}` and `fp >= 1`. |
 | **SFVInt** (`arXiv:2403.06898`, §3.2) | 8-byte mask example assigns `mval = 63` (`0b00111111`) to 6-byte + 2-byte masks instead of 7-byte + 1-byte (`6+2` is `mval = 95`). | `v1 = 2^42` (7B), `v2 = 0` (1B) has `mval = 63`; printed `0x00007f7f7f7f7f7f` / `0x7f7f000000000000` fails to recover either integer. | Exact `mval = 63` masks (`0x007f..7f`, `0x7f00..00`), exact `mval = 95` masks, plus verified 6-byte 64-case bulk decoder & SWAR MSB6 gather. |
 | **Harley-Seal / Lauradoux12** (`arXiv:1611.07612`, Fig. 5 & 10) | 1. Fig. 5 `lauradoux12` omits `& 0x00000000FFFFFFFF` on `uint64_t acc + (acc >> 32)`.<br>2. Muła AVX2 8-bit lane counter overflows at 32 vectors (`32 * 8 = 256 ≡ 0`). | `[0x8000000000000000, 0, ..., 0]` (true popcount `1`) returns `2^32 + 1 = 4,294,967,297`! | Applies `& 0x00000000FFFFFFFFULL` mask unconditionally; strictly flushes Muła AVX2 accumulator every `<= 31` vectors. |
 | **SIMD UTF-8 Validator** (`arXiv:2010.03090`, Alg. 1) | 1. `0xF0` rejects `c1 ∈ 0x80..0x9F` instead of `0x80..0x8F` (rejects valid emojis!).<br>2. `0xF4` rejects `c1 ∈ 0xA0..0xBF` instead of `0x90..0xBF` (accepts invalid `> U+10FFFF`!). | Rejects valid smiley `U+1F600` (`F0 9F 98 80`) & `U+010000`; accepts invalid `U+110000` (`F4 90 80 80`). | Repaired RFC 3629 boundaries (`0xF0 -> [0x90,0xBF]`, `0xF4 -> [0x80,0x8F]`) + 3-table AVX2 `vpshufb` validator verified over all 65,536 byte pairs. |
 | **Ozaki-II Centered CRT** (`arXiv:2606.29129`) | Unbounded multi-modulus CRT dot-product accumulation silently wraps modulo `M` whenever `2 * K * A * B >= M`. | Compact `{127, 125, 121}` (`M = 1,920,875`, `A = B = 127`): `K = 59` is exact (`+951,611`), while `K = 60` wraps `+967,740` silently onto `-953,135` (`err = M`). | Lean-certified `vs_ozaki_kmax(M, A, B)` guard returns `VS_OZAKI_ERR_OVERFLOW` when `K > K_max`; FP64-grade 8-modulus set (`M = 3.10 × 10^{16} > 2^{54}`) is bit-for-bit exact at `K = 100,000` (up to `K_max = 9.6 × 10^{11}`). |
+
+---
+
+## v1.3 Highlights (CS-PQ SIMD Product Quantization + 5-Op E-Graph SWAR)
+
+1. **New Single-Header Kernel: `vs_cspq.h` — CS-PQ (`arXiv:2605.25521`)**:
+   - **Ranking-Oriented Sorted-Distance Rewriting**: Rewrites $\|x_m - c_{m,k}\|_2^2 = \|x_m\|_2^2 + \|c_{m,k}\|_2^2 - 2\langle x_m, c_{m,k}\rangle$ to $\arg\min_k (\tfrac{1}{2}\|c_{m,k}\|_2^2 - \langle x_m, c_{m,k}\rangle)$ with precomputed FP64-accurate centroid norms, cutting inner-loop work to a single FMA per coordinate with zero horizontal reductions.
+   - **Centroid-Parallel AoSoA Tiling & Chunk-Centric Execution**: Packs codebooks into 32-byte-aligned `[K_blocks][d_m][8]` tiles and streams L1d-resident 256-vector subspace chunks through a 4-vector × 16-centroid AVX2 FMA kernel (supporting arbitrary $D \ge M \ge 1$ and $1 \le K \le 256$, including non-multiple-of-8 $D$ and uneven $D/M$ splits) with bit-exact portable C99 scalar fallback.
+   - **100k × 128-D (`M=16, K=256`) Throughput**: Encodes at **`0.525 M vec/s`** (**`8.57×`** vs `-O3 -mavx2 -mfma` naive C99, **`8.61×`** vs NumPy BLAS GEMM), scans full ADC at **`197.1 M vec/s`** (**`1.87×`** vs naive C99, **`20.3×`** vs NumPy), and executes exact zero-FN Top-10 ADC search with monotone partial-sum early termination at **`155.1 M vec/s`** (**`1.48×`** vs full naive scan).
+2. **E-Graph 5-Op De Morgan SWAR Zero-Lane Optimization (`vs_cuckoo_swar.h`)**:
+   - Simplified the universal borrow-free SWAR zero-lane mask from 6 ops `~((x | hi) - lo) & (~x) & hi` to 5 portable ops **`~(((x | hi) - lo) | x) & hi`** (lowering to **4 ALU instructions** via BMI1 `andn` on x86-64).
+   - Proved unconditionally bit-exact for all `x, lo, hi : BitVec 64` in Lean 4.36 (`swar_egraph_5op_equiv`) and exhaustively verified across all 65,536 8-bit pairs & 65,536 16-bit lane patterns (`+15.4%` portable / `+12.6%` BMI1 microbenchmark speedup).
 
 ---
 
@@ -81,7 +94,10 @@ Reproduce on your hardware via `make bench` (AVX2 + BMI2 + POPCNT) and `make ben
 | **6. SFVInt Bulk LEB128 Decode** (2M mixed 1–4B varints) | **168.6 M ints/s** | 90.0 M ints/s | 134.9 M ints/s (basic) | **1.25x** |
 | **7. Harley-Seal Popcount** (4 MiB × 200 reps) | **19.29 GB/s** | 9.10 GB/s | 1.10 GB/s (Wegner) | **17.5x** |
 | **8. SIMD Lookup UTF-8** (4 MiB mixed ASCII+CJK+Emoji) | **8.02 GB/s** | 0.20 GB/s | 0.25 GB/s (branchy) | **32.58x** |
-| **9. Ozaki-II 8-Mod CRT Dot** ($K=65{,}536$, $M > 2^{54}$) | **2.74 GOPS (FP64)** | 0.29 GOPS (FP64) | 0.008 GOPS (scalar CRT) | **339.2x** |
+| **9. Ozaki-II 8-Mod CRT Dot** ($K=65{,}536$, $M > 2^{54}$) | **2.73 GOPS (FP64)** | 0.26 GOPS (FP64) | 0.008 GOPS (scalar CRT) | **334.4x** |
+| **10a. CS-PQ Encode** (100k × 128-D, $M=16, K=256$) | **0.525 M vec/s** | 0.043 M vec/s | 0.061 M vec/s (naive / NumPy) | **8.57x** |
+| **10b. CS-PQ ADC Scan (full)** (100k × $M=16$) | **197.1 M vec/s** | 124.0 M vec/s | 105.2 M vec/s (C99) / 9.7 (NumPy) | **1.87x** (20.3x NP) |
+| **10c. CS-PQ ADC Top-10 Pruned** (100k × $M=16$) | **155.1 M vec/s** | 120.9 M vec/s | 105.2 M vec/s (full scan) | **1.48x** (16.0x NP) |
 
 ---
 
@@ -132,10 +148,12 @@ int example(const uint8_t *buf, size_t len, const int8_t *a, const int8_t *b, si
 
 ## Formal Verification (`lean/VeriCSystemsCore.lean`)
 
-`lean/VeriCSystemsCore.lean` requires **zero external dependencies** (pure Lean 4.36 core `Init`, zero Mathlib, zero `sorry`, zero `admit`, zero `bv_decide`, zero `native_decide`, zero custom axioms) and compiles in ~3 seconds with `lean lean/VeriCSystemsCore.lean` (**41 public theorems**, 43 total with private lemmas):
+`lean/VeriCSystemsCore.lean` requires **zero external dependencies** (pure Lean 4.36 core `Init`, zero Mathlib, zero `sorry`, zero `admit`, zero `bv_decide`, zero `native_decide`, zero custom axioms) and compiles in ~3 seconds with `lean lean/VeriCSystemsCore.lean` (**51 public theorems**, 53 total with private lemmas):
 
-- **Windowed Cuckoo & Universal `BitVec 64` Borrow-Free SWAR**:
-  `cuckoo_paper_borrow_counterexample`, `laneExactZero16_iff`, `zero_borrow_lane_factoring` (arbitrary $n$-byte words), `single_byte_swar_exact`, `repairedSwar64_exact` (universal `BitVec 64` without `bv_decide`), & `mycroft_swar64_false_positive_counterexample`
+- **CS-PQ Product Quantization (`arXiv:2605.25521`)**:
+  `cspq_sqDist_decomp`, `cspq_sqDist_nonneg`, `cspq_rankScore_order_equiv`, `cspq_rankScore_strict_equiv`, `cspq_adc_partial_sum_monotone`, `cspq_adc_early_termination_sound`, & `cspq_pq_lut_early_termination_sound`
+- **Windowed Cuckoo & Universal `BitVec 64` Borrow-Free 5-Op E-Graph SWAR**:
+  `cuckoo_paper_borrow_counterexample`, `laneExactZero16_iff`, `zero_borrow_lane_factoring` (arbitrary $n$-byte words), `single_byte_swar_exact`, `repairedSwar64_exact` (universal `BitVec 64` without `bv_decide`), `mycroft_swar64_false_positive_counterexample`, `swar_egraph_5op_equiv`, `cuckooExactMask16_egraph_eq`, & `repairedSwar64_egraph_exact`
 - **Ozaki Scheme II Centered Multi-Modulus CRT (`arXiv:2606.29129`)**:
   `ozaki_crt_uniqueness_two`, `ozaki_multi_moduli_crt_uniqueness`, `ozaki_dot_product_abs_bound`, `ozaki_exact_dot_product_certificate`, `ozaki_dot_product_bound_sharp`, `ozaki_compact3_kmax_witness`, & `ozaki_fp64_8mod_range_witness`
 - **Lauradoux12 Popcount**: `lauradoux12_mask_counterexample` & `lauradouxFinalFixed_exact`

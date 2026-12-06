@@ -1,5 +1,5 @@
 /*
- * bench_all.c — Throughput & Latency Benchmarks for all 9 veric-systems Kernels
+ * bench_all.c — Throughput & Latency Benchmarks for all 10 veric-systems Kernels
  *               vs. Naive Reference Baselines.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -88,6 +88,56 @@ static int64_t naive_ozaki_crt_scalar(
     return out;
 }
 
+static void naive_pq_encode_f32(
+    const float *X,
+    const float *C,
+    size_t N,
+    size_t D,
+    size_t M,
+    size_t K,
+    uint8_t *out
+) {
+    size_t ds = D / M;
+    for (size_t i = 0u; i < N; ++i) {
+        const float *x = X + i * D;
+        for (size_t m = 0u; m < M; ++m) {
+            const float *xm = x + m * ds;
+            const float *cm = C + m * K * ds;
+            float best_d = (float)INFINITY;
+            uint8_t best_k = 0u;
+            for (size_t k = 0u; k < K; ++k) {
+                const float *ck = cm + k * ds;
+                float d2 = 0.0f;
+                for (size_t d = 0u; d < ds; ++d) {
+                    float diff = xm[d] - ck[d];
+                    d2 += diff * diff;
+                }
+                if (d2 < best_d) {
+                    best_d = d2;
+                    best_k = (uint8_t)k;
+                }
+            }
+            out[i * M + m] = best_k;
+        }
+    }
+}
+
+static void naive_adc_scan_f32(
+    const uint8_t *codes,
+    size_t N,
+    size_t M,
+    size_t K,
+    const float *lut,
+    float *out
+) {
+    for (size_t i = 0u; i < N; ++i) {
+        const uint8_t *c = codes + i * M;
+        float s = 0.0f;
+        for (size_t m = 0u; m < M; ++m) s += lut[m * K + c[m]];
+        out[i] = s;
+    }
+}
+
 static volatile uint64_t g_sink = 0ULL;
 
 int main(void) {
@@ -97,6 +147,12 @@ int main(void) {
     printf("Compiled with: AVX2");
 #else
     printf("Compiled with: Portable C99");
+#endif
+#if defined(__FMA__)
+    printf(" + FMA");
+#endif
+#if defined(__BMI__)
+    printf(" + BMI1");
 #endif
 #if defined(__BMI2__)
     printf(" + BMI2\n\n");
@@ -434,6 +490,95 @@ int main(void) {
                "9. Ozaki-II 8-Mod CRT Dot", gops_vs, gops_ref, dt_ref / dt_vs);
         for (size_t j = 0u; j < 8u; ++j) { free(a_sl[j]); free(b_sl[j]); }
         free(a); free(b);
+    }
+
+    /* 10. CS-PQ: 100k x 128-D (M=16, K=256) Encoding & ADC Scanning */
+    {
+        const size_t N = 100000u, D = 128u, M = 16u, K = 256u;
+        float *X = (float *)malloc(N * D * sizeof(float));
+        float *C = (float *)malloc(K * D * sizeof(float));
+        float *Q = (float *)malloc(D * sizeof(float));
+        uint8_t *codes = (uint8_t *)malloc(N * M);
+        uint8_t *codes_ref = (uint8_t *)malloc(10000u * M);
+        float *lut = (float *)malloc(M * K * sizeof(float));
+        float *dists = (float *)malloc(N * sizeof(float));
+
+        for (size_t i = 0u; i < N * D; ++i) {
+            X[i] = (float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFFFULL) - (1 << 23)) / (float)(1 << 23);
+        }
+        for (size_t i = 0u; i < K * D; ++i) {
+            C[i] = (float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFFFULL) - (1 << 23)) / (float)(1 << 23);
+        }
+        for (size_t i = 0u; i < D; ++i) {
+            Q[i] = (float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFFFULL) - (1 << 23)) / (float)(1 << 23);
+        }
+
+        vs_cspq_codebook_t cb;
+        vs_cspq_init(&cb, D, M, K, C);
+
+        /* 10a. CS-PQ Encoding (100k x 128-D) vs Naive scalar (scaled from 10k) */
+        double t0 = now_sec();
+        vs_cspq_encode_batch(&cb, X, N, codes);
+        double dt_enc = now_sec() - t0;
+        g_sink ^= codes[N * M / 2u];
+
+        const size_t N_ref = 10000u;
+        t0 = now_sec();
+        naive_pq_encode_f32(X, C, N_ref, D, M, K, codes_ref);
+        double dt_enc_ref = (now_sec() - t0) * ((double)N / (double)N_ref);
+        g_sink ^= codes_ref[N_ref * M / 2u];
+
+        printf("%-28s | %6.3f M vec/s     | %6.3f M vec/s     | %7.2fx\n",
+               "10a. CS-PQ Encode (100kx128)",
+               (double)N / dt_enc / 1e6,
+               (double)N / dt_enc_ref / 1e6,
+               dt_enc_ref / dt_enc);
+
+        /* 10b. CS-PQ Full ADC Scan (100k x M=16 x 200 reps) */
+        vs_cspq_build_lut(&cb, Q, lut);
+        int reps = 200;
+        t0 = now_sec();
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&codes[0] = codes[0];
+            vs_cspq_adc_scan_batch(codes, N, M, K, lut, VS_CSPQ_NO_EARLY_EXIT, dists);
+            g_sink ^= (uint64_t)(dists[r] * 1000.0f);
+        }
+        double dt_adc = now_sec() - t0;
+
+        t0 = now_sec();
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&codes[0] = codes[0];
+            naive_adc_scan_f32(codes, N, M, K, lut, dists);
+            g_sink ^= (uint64_t)(dists[r] * 1000.0f);
+        }
+        double dt_adc_ref = now_sec() - t0;
+
+        printf("%-28s | %6.1f M vec/s     | %6.1f M vec/s     | %7.2fx\n",
+               "10b. CS-PQ ADC Scan (full)",
+               (double)N * reps / dt_adc / 1e6,
+               (double)N * reps / dt_adc_ref / 1e6,
+               dt_adc_ref / dt_adc);
+
+        /* 10c. CS-PQ Early-Exit Top-10 ADC Scan (100k x M=16 x 200 reps) */
+        size_t top_idx[10];
+        float  top_dist[10];
+        size_t top_cnt = 0u;
+        t0 = now_sec();
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&codes[0] = codes[0];
+            vs_cspq_adc_topk(codes, N, M, K, lut, 10u, top_idx, top_dist, &top_cnt);
+            g_sink ^= top_idx[0];
+        }
+        double dt_topk = now_sec() - t0;
+
+        printf("%-28s | %6.1f M vec/s     | %6.1f M vec/s     | %7.2fx\n",
+               "10c. CS-PQ ADC Top-10 Pruned",
+               (double)N * reps / dt_topk / 1e6,
+               (double)N * reps / dt_adc_ref / 1e6,
+               dt_adc_ref / dt_topk);
+
+        vs_cspq_free(&cb);
+        free(X); free(C); free(Q); free(codes); free(codes_ref); free(lut); free(dists);
     }
 
     return 0;
