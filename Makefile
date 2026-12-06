@@ -19,18 +19,26 @@ test-portable: $(BUILD_DIR)
 	./$(BUILD_DIR)/test_portable
 	$(CC) $(CFLAGS) tests/test_cspq.c $(LDFLAGS) -o $(BUILD_DIR)/test_cspq_portable
 	./$(BUILD_DIR)/test_cspq_portable
+	$(CC) $(CFLAGS) tests/test_merit_graph.c $(LDFLAGS) -o $(BUILD_DIR)/test_merit_portable
+	./$(BUILD_DIR)/test_merit_portable
 
 test-simd: $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_simd
 	./$(BUILD_DIR)/test_simd
 	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_cspq.c $(LDFLAGS) -o $(BUILD_DIR)/test_cspq_simd
 	./$(BUILD_DIR)/test_cspq_simd
+	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_merit_graph.c $(LDFLAGS) -o $(BUILD_DIR)/test_merit_simd
+	./$(BUILD_DIR)/test_merit_simd
 
 test-asan: $(BUILD_DIR)
 	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_asan
 	./$(BUILD_DIR)/test_asan
 	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_cspq.c $(LDFLAGS) -o $(BUILD_DIR)/test_cspq_asan
 	./$(BUILD_DIR)/test_cspq_asan
+	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_merit_graph.c $(LDFLAGS) -o $(BUILD_DIR)/test_merit_asan
+	./$(BUILD_DIR)/test_merit_asan
+	$(CC) $(ASANFLAGS) tests/test_merit_graph.c $(LDFLAGS) -o $(BUILD_DIR)/test_merit_asan_portable
+	./$(BUILD_DIR)/test_merit_asan_portable
 
 test: test-portable test-simd test-asan
 

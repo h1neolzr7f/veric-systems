@@ -1,8 +1,8 @@
 /*
  * veric_systems.h — Umbrella Single-Header Include for veric-systems.
  *
- * Single-Header Zero-Dependency C99+SIMD Implementations of 10 SOTA Systems Papers,
- * Formally Backed by Lean 4.36 & Fixing Silent Bugs Caught in 8 Original Papers.
+ * Single-Header Zero-Dependency C99+SIMD Implementations of 12 SOTA Systems Papers,
+ * Formally Backed by Lean 4.36 & Fixing Silent Bugs Caught in 10 Original Papers.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -11,7 +11,7 @@
 #define VERIC_SYSTEMS_H
 
 #define VERIC_SYSTEMS_VERSION_MAJOR 1
-#define VERIC_SYSTEMS_VERSION_MINOR 3
+#define VERIC_SYSTEMS_VERSION_MINOR 4
 #define VERIC_SYSTEMS_VERSION_PATCH 0
 
 #include "vs_quadrank.h"
@@ -24,5 +24,6 @@
 #include "vs_utf8.h"
 #include "vs_ozaki_crt.h"
 #include "vs_cspq.h"
+#include "vs_merit_graph.h"
 
 #endif /* VERIC_SYSTEMS_H */

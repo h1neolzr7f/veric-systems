@@ -1,6 +1,6 @@
 /*
- * bench_all.c — Throughput & Latency Benchmarks for all 10 veric-systems Kernels
- *               vs. Naive Reference Baselines.
+ * bench_all.c — Throughput & Latency Benchmarks for all 11 veric-systems Headers
+ *               (12 SOTA Papers) vs. Naive Reference Baselines.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -579,6 +579,116 @@ int main(void) {
 
         vs_cspq_free(&cb);
         free(X); free(C); free(Q); free(codes); free(codes_ref); free(lut); free(dists);
+    }
+
+    /* 11. MERIT In-Place Dynamic Delete + RP-Tuning In-Place alpha-Prune + Search (20k x 32-D) */
+    {
+        const uint32_t N = 20000u, DEL_N = 5000u, D = 32u, NCL = 64u, NQ = 500u;
+        float *ctrs = (float *)malloc((size_t)NCL * D * sizeof(float));
+        float *vecs = (float *)malloc((size_t)N * D * sizeof(float));
+        float *qrys = (float *)malloc((size_t)NQ * D * sizeof(float));
+        uint32_t *slots = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+
+        for (uint32_t i = 0u; i < NCL * D; ++i) {
+            ctrs[i] = 2.0f * ((float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFu) - 32768) / 16384.0f);
+        }
+        for (uint32_t i = 0u; i < N; ++i) {
+            uint32_t c = (uint32_t)(bench_rng(&rng) % NCL);
+            for (uint32_t d = 0u; d < D; ++d) {
+                float noise = 0.35f * ((float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFu) - 32768) / 16384.0f);
+                vecs[(size_t)i * D + d] = ctrs[(size_t)c * D + d] + noise;
+            }
+        }
+        for (uint32_t q = 0u; q < NQ; ++q) {
+            uint32_t c = (uint32_t)(bench_rng(&rng) % NCL);
+            for (uint32_t d = 0u; d < D; ++d) {
+                float noise = 0.35f * ((float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFu) - 32768) / 16384.0f);
+                qrys[(size_t)q * D + d] = ctrs[(size_t)c * D + d] + noise;
+            }
+        }
+
+        vs_merit_config_t cfg = vs_merit_default_config(D, N);
+        cfg.max_deg = 28u;
+        cfg.ef_construction = 64u;
+        cfg.ef_delete = 24u;
+        cfg.alpha = 1.35f;
+
+        vs_merit_graph_t g;
+        vs_merit_init(&g, &cfg);
+        for (uint32_t i = 0u; i < N; ++i) {
+            vs_merit_insert(&g, (uint64_t)(i + 1u), vecs + (size_t)i * D, &slots[i]);
+        }
+
+        /* 11a. MERIT In-Place Delete (5,000 vectors) vs Full Rebuild of surviving 15,000 */
+        double t0 = now_sec();
+        for (uint32_t i = 0u; i < DEL_N; ++i) {
+            vs_merit_delete(&g, slots[i]);
+        }
+        double dt_del = now_sec() - t0;
+
+        vs_merit_graph_t g_rb;
+        vs_merit_config_t cfg_rb = cfg;
+        cfg_rb.alpha = 1.05f;
+        cfg_rb.max_deg = 20u;
+        vs_merit_init(&g_rb, &cfg_rb);
+        t0 = now_sec();
+        for (uint32_t i = DEL_N; i < N; ++i) {
+            vs_merit_insert(&g_rb, (uint64_t)(i + 1u), vecs + (size_t)i * D, NULL);
+        }
+        double dt_rb = now_sec() - t0;
+        vs_merit_free(&g_rb);
+
+        printf("%-28s | %6.1f k del/s     | %6.2f s rebuild  | %7.2fx\n",
+               "11a. MERIT In-Place Del (5k)",
+               (double)DEL_N / dt_del / 1e3,
+               dt_rb,
+               dt_rb / dt_del);
+
+        /* 11b. Prune, Don't Rebuild: In-Place alpha-Tuning (1.35 -> 1.05, M=20) vs Rebuild */
+        vs_merit_prune_stats_t pst = {0};
+        t0 = now_sec();
+        vs_merit_prune_alpha(&g, 1.05f, 20u, &pst);
+        double dt_prune = now_sec() - t0;
+        g_sink ^= pst.edges_after;
+
+        printf("%-28s | %6.1f ms in-place | %6.1f ms rebuild | %7.1fx\n",
+               "11b. RP-Tuning alpha-Prune",
+               dt_prune * 1e3,
+               dt_rb * 1e3,
+               dt_rb / dt_prune);
+
+        /* 11c. MERIT Greedy Beam Search Top-10 (ef=96) vs Brute-Force L2 Scan */
+        vs_merit_result_t res[10];
+        uint32_t cnt = 0u;
+        t0 = now_sec();
+        for (uint32_t q = 0u; q < NQ; ++q) {
+            vs_merit_search(&g, qrys + (size_t)q * D, 10u, 96u, res, &cnt);
+            if (cnt > 0u) g_sink ^= res[0].ext_id;
+        }
+        double dt_q = now_sec() - t0;
+
+        t0 = now_sec();
+        for (uint32_t q = 0u; q < NQ; ++q) {
+            const float *qv = qrys + (size_t)q * D;
+            float best = FLT_MAX;
+            uint32_t best_s = 0u;
+            for (uint32_t s = 0u; s < g.allocated_slots; ++s) {
+                if (!g.live[s]) continue;
+                float d = vs_merit_l2_sq_scalar(qv, vs_merit_vec_ptr(&g, s), D);
+                if (d < best) { best = d; best_s = s; }
+            }
+            g_sink ^= best_s;
+        }
+        double dt_bf = now_sec() - t0;
+
+        printf("%-28s | %6.2f k QPS       | %6.2f k QPS (BF) | %7.2fx\n",
+               "11c. MERIT Beam Top-10",
+               (double)NQ / dt_q / 1e3,
+               (double)NQ / dt_bf / 1e3,
+               dt_bf / dt_q);
+
+        vs_merit_free(&g);
+        free(ctrs); free(vecs); free(qrys); free(slots);
     }
 
     return 0;

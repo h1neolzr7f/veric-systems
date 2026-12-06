@@ -1001,4 +1001,326 @@ theorem cspq_pq_lut_early_termination_sound (M ds : Nat)
     (fun m => cspq_sqDist_nonneg ds (q m) (c m))
     p hp threshold hprune
 
+/-!
+## 11. MERIT Dynamic Versioned Graph (`arXiv:2607.29173`) &
+##     Prune, Don't Rebuild α-Reachable Tuning (`arXiv:2602.08097`)
+
+Formal proofs of:
+  - 64-bit packed `(version, slot)` edge codec invertibility
+  - Monotonic slot version lifecycle & unconditional stale-edge rejection after delete/reuse
+  - Strict ABA safety before wrap-around (`0 < k < Vmax`) and exact `2^16` wrap witness
+  - Version-filtered adjacency soundness (no deleted or stale edge enters the beam)
+  - α-RNG occlusion monotonicity (`α1 ≤ α2`) & nested α-reachability monotonicity
+  - Sorted `RobustPrune` nearest-neighbor preservation (`α ≥ 1, maxDeg ≥ 1`) & degree/subset bounds
+  - Repaired Theorem 3.2 Part 1 sorted `RP-Tuning` reachability composition (`1 / (1/α1 + 1/α2)`)
+  - Theorem 3.1 literal preprint formula strict-inequality typo witness
+-/
+
+/-- 64-bit MERIT edge word packing: upper 32 bits = version, lower 32 bits = slot ID. -/
+def meritEncodeEdge (ver slot : Nat) : Nat := ver * 4294967296 + slot
+
+/-- Decode upper 32-bit version counter from packed 64-bit MERIT edge word. -/
+def meritDecodeVer (word : Nat) : Nat := word / 4294967296
+
+/-- Decode lower 32-bit physical slot ID from packed 64-bit MERIT edge word. -/
+def meritDecodeSlot (word : Nat) : Nat := word % 4294967296
+
+/-- Packed 64-bit MERIT edge codec roundtrip (version). -/
+theorem merit_decode_ver_encode (ver slot : Nat) (hslot : slot < 4294967296) :
+    meritDecodeVer (meritEncodeEdge ver slot) = ver := by
+  unfold meritDecodeVer meritEncodeEdge
+  omega
+
+/-- Packed 64-bit MERIT edge codec roundtrip (slot ID). -/
+theorem merit_decode_slot_encode (ver slot : Nat) (hslot : slot < 4294967296) :
+    meritDecodeSlot (meritEncodeEdge ver slot) = slot := by
+  unfold meritDecodeSlot meritEncodeEdge
+  omega
+
+/-- Slot lifecycle state in MERIT: liveness flag and monotonic version counter. -/
+structure MeritSlotState where
+  live : Bool
+  ver  : Nat
+  deriving DecidableEq
+
+/-- Versioned edge referencing a target physical slot and stamped version. -/
+structure MeritEdge where
+  slot : Nat
+  ver  : Nat
+  deriving DecidableEq
+
+/-- Edge validity check executed during MERIT lazy-filtered graph traversal. -/
+def meritEdgeValid (tbl : Nat → MeritSlotState) (e : MeritEdge) : Bool :=
+  (tbl e.slot).live && decide ((tbl e.slot).ver = e.ver)
+
+/-- MERIT logical deletion transition on a single slot: marks dead and bumps version. -/
+def meritDeleteSlot (st : MeritSlotState) : MeritSlotState :=
+  { live := false, ver := st.ver + 1 }
+
+/-- MERIT slot reuse transition from free-list: marks live and bumps version again. -/
+def meritReuseSlot (st : MeritSlotState) : MeritSlotState :=
+  { live := true, ver := st.ver + 1 }
+
+/-- Deleting a slot strictly increases its version counter and clears its live bit. -/
+theorem merit_delete_strictly_monotone (st : MeritSlotState) :
+    st.ver < (meritDeleteSlot st).ver ∧ (meritDeleteSlot st).live = false := by
+  unfold meritDeleteSlot
+  exact ⟨Nat.lt_succ_self st.ver, rfl⟩
+
+/-- Stale-edge rejection after logical deletion: any edge stamped at version `v`
+    is unconditionally rejected once its target slot is deleted. -/
+theorem merit_stale_edge_rejected_after_delete
+    (tbl : Nat → MeritSlotState) (s : Nat) (e : MeritEdge)
+    (htarget : e.slot = s) :
+    meritEdgeValid (fun i => if i = s then meritDeleteSlot (tbl s) else tbl i) e = false := by
+  unfold meritEdgeValid meritDeleteSlot
+  rw [htarget]
+  simp
+
+/-- Stale-edge rejection across arbitrary delete+reuse cycles without wrap-around:
+    if a slot currently holds version `v_now > v_old` (e.g., after any `k ≥ 1`
+    monotonic delete/reuse bumps), an old edge stamped at `v_old` is NEVER accepted
+    as live, even when the physical slot is live again with a new vector. -/
+theorem merit_stale_edge_rejected_after_reuse
+    (tbl : Nat → MeritSlotState) (e : MeritEdge)
+    (hstrict : e.ver < (tbl e.slot).ver) :
+    meritEdgeValid tbl e = false := by
+  unfold meritEdgeValid
+  have hne : (tbl e.slot).ver ≠ e.ver := by omega
+  simp [hne]
+
+/-- Concrete 1-cycle delete + free-list reuse transition rejects every prior edge. -/
+theorem merit_delete_then_reuse_rejects_stale
+    (tbl : Nat → MeritSlotState) (s : Nat) (e : MeritEdge)
+    (htarget : e.slot = s) (hstamp : e.ver = (tbl s).ver) :
+    meritEdgeValid
+      (fun i => if i = s then meritReuseSlot (meritDeleteSlot (tbl s)) else tbl i) e = false := by
+  apply merit_stale_edge_rejected_after_reuse
+  rw [htarget, hstamp]
+  simp [meritReuseSlot, meritDeleteSlot]
+  omega
+
+/-- Strict ABA safety before wrap-around (MERIT §5.2):
+    for any wrap ceiling `Vmax > 0` and any `0 < k < Vmax`,
+    `(v + k) % Vmax ≠ v % Vmax`. -/
+theorem merit_aba_safe_before_wrap (v k Vmax : Nat) (hk_pos : 0 < k) (hk_lt : k < Vmax) :
+    (v + k) % Vmax ≠ v % Vmax := by
+  have h1 : (v + k) % Vmax = (v % Vmax + k) % Vmax := by
+    rw [Nat.add_mod, Nat.mod_eq_of_lt hk_lt]
+  rw [h1]
+  have hv : v % Vmax < Vmax := Nat.mod_lt v (by omega)
+  by_cases hsum : v % Vmax + k < Vmax
+  · rw [Nat.mod_eq_of_lt hsum]
+    omega
+  · have hge : Vmax ≤ v % Vmax + k := by omega
+    have hlt2 : v % Vmax + k - Vmax < Vmax := by omega
+    have hmod : (v % Vmax + k) % Vmax = v % Vmax + k - Vmax := by
+      have hsub : v % Vmax + k = (v % Vmax + k - Vmax) + Vmax := by omega
+      rw [hsub, Nat.add_mod_right, Nat.mod_eq_of_lt hlt2]
+      omega
+    rw [hmod]
+    omega
+
+/-- Exact 16-bit ABA wrap-around counterexample (MERIT §5.2, `Vmax = 2^16 = 65536`):
+    after exactly 65,536 bumps without compaction, the modular version wraps back
+    to `v % 65536`, proving why `vs_merit_graph.h` enforces a wrap-guard compaction. -/
+theorem merit_aba_wrap_counterexample (v : Nat) :
+    (v + 65536) % 65536 = v % 65536 := by
+  exact Nat.add_mod_right v 65536
+
+/-- Version-filtered adjacency traversal soundness: every edge surviving
+    `List.filter (meritEdgeValid tbl)` points to a currently live slot with exact
+    matching version (zero deleted or stale-reused IDs can enter the search beam). -/
+theorem merit_filtered_adj_all_valid
+    (tbl : Nat → MeritSlotState) (adj : List MeritEdge) (e : MeritEdge)
+    (hmem : e ∈ adj.filter (meritEdgeValid tbl)) :
+    (tbl e.slot).live = true ∧ (tbl e.slot).ver = e.ver := by
+  have hvalid : meritEdgeValid tbl e = true := (List.mem_filter.mp hmem).2
+  unfold meritEdgeValid at hvalid
+  cases hlive : (tbl e.slot).live with
+  | false =>
+    simp [hlive] at hvalid
+  | true =>
+    simp [hlive] at hvalid
+    exact ⟨rfl, hvalid⟩
+
+/-- Exact integer-scaled α-RNG occlusion predicate (`d(u, w) * α ≤ d(p, w)`
+    with rational `α = αNum / αDen`, `αDen > 0`). -/
+def alphaOccludes (αNum αDen duw dpw : Nat) : Prop :=
+  duw * αNum ≤ dpw * αDen
+
+/-- α-RNG Occlusion Monotonicity (`arXiv:2602.08097`):
+    when `α1 ≤ α2` (`α1Num / α1Den ≤ α2Num / α2Den` with positive denominators),
+    every edge occluded under looser `α2` is ALSO occluded under tighter `α1`
+    (equivalently, every edge surviving tighter `α1` also survives looser `α2`). -/
+theorem alpha_prune_occlusion_monotone
+    (α1Num α1Den α2Num α2Den duw dpw : Nat)
+    (_hden1 : 0 < α1Den) (hden2 : 0 < α2Den)
+    (hle : α1Num * α2Den ≤ α2Num * α1Den)
+    (hocc2 : alphaOccludes α2Num α2Den duw dpw) :
+    alphaOccludes α1Num α1Den duw dpw := by
+  unfold alphaOccludes at *
+  have h1 : duw * (α1Num * α2Den) ≤ duw * (α2Num * α1Den) := Nat.mul_le_mul_left duw hle
+  have h2 : (duw * α2Num) * α1Den ≤ (dpw * α2Den) * α1Den := Nat.mul_le_mul_right α1Den hocc2
+  have h3 : (duw * α1Num) * α2Den ≤ (dpw * α1Den) * α2Den := by
+    have ha : (duw * α1Num) * α2Den = duw * (α1Num * α2Den) := by rw [Nat.mul_assoc]
+    have hb : duw * (α2Num * α1Den) = (duw * α2Num) * α1Den := by rw [Nat.mul_assoc]
+    have hc : (dpw * α2Den) * α1Den = (dpw * α1Den) * α2Den := by
+      rw [Nat.mul_assoc, Nat.mul_comm α2Den α1Den, ← Nat.mul_assoc]
+    omega
+  exact Nat.le_of_mul_le_mul_right h3 hden2
+
+/-- Relational step of sorted `RobustPrune` (`arXiv:2602.08097` Alg. 1):
+    scans an ascending-distance candidate list, accepting each candidate not occluded
+    by any already-selected neighbor, up to degree cap `maxDeg`. -/
+def sortedRobustPruneLoop {V : Type}
+    (occludes : V → V → Bool) (maxDeg : Nat)
+    (cands : List V) (acc : List V) : List V :=
+  match cands with
+  | [] => acc
+  | w :: rest =>
+    if acc.length < maxDeg then
+      if acc.any (fun u => occludes u w) then
+        sortedRobustPruneLoop occludes maxDeg rest acc
+      else
+        sortedRobustPruneLoop occludes maxDeg rest (acc ++ [w])
+    else
+      acc
+
+def sortedRobustPrune {V : Type}
+    (occludes : V → V → Bool) (maxDeg : Nat) (cands : List V) : List V :=
+  sortedRobustPruneLoop occludes maxDeg cands []
+
+private theorem sortedRobustPruneLoop_mem_acc {V : Type}
+    (occludes : V → V → Bool) (maxDeg : Nat)
+    (cands acc : List V) (x : V) (hx : x ∈ acc) :
+    x ∈ sortedRobustPruneLoop occludes maxDeg cands acc := by
+  induction cands generalizing acc with
+  | nil => exact hx
+  | cons w rest ih =>
+    unfold sortedRobustPruneLoop
+    split
+    · split
+      · exact ih acc hx
+      · exact ih (acc ++ [w]) (List.mem_append_left [w] hx)
+    · exact hx
+
+/-- Nearest Surviving Neighbor Guarantee (`arXiv:2602.08097` Alg. 1):
+    on any non-empty distance-sorted candidate list `nearest :: rest` with `maxDeg ≥ 1`
+    and ANY α-occlusion predicate (`α ≥ 1`), the nearest surviving candidate is NEVER pruned. -/
+theorem alpha_prune_nearest_never_pruned {V : Type}
+    (occludes : V → V → Bool) (maxDeg : Nat) (hdeg : 1 ≤ maxDeg)
+    (nearest : V) (rest : List V) :
+    nearest ∈ sortedRobustPrune occludes maxDeg (nearest :: rest) := by
+  unfold sortedRobustPrune sortedRobustPruneLoop
+  have hlt : 0 < maxDeg := by omega
+  simp [hlt]
+  exact sortedRobustPruneLoop_mem_acc occludes maxDeg rest [nearest] nearest (by simp)
+
+private theorem sortedRobustPruneLoop_length_le {V : Type}
+    (occludes : V → V → Bool) (maxDeg : Nat)
+    (cands acc : List V) (hacc : acc.length ≤ maxDeg) :
+    (sortedRobustPruneLoop occludes maxDeg cands acc).length ≤ maxDeg := by
+  induction cands generalizing acc with
+  | nil => exact hacc
+  | cons w rest ih =>
+    unfold sortedRobustPruneLoop
+    split
+    · rename_i hlt
+      split
+      · exact ih acc hacc
+      · apply ih (acc ++ [w])
+        simp; omega
+    · exact hacc
+
+private theorem sortedRobustPruneLoop_subset {V : Type}
+    (occludes : V → V → Bool) (maxDeg : Nat)
+    (cands acc : List V) (x : V)
+    (hx : x ∈ sortedRobustPruneLoop occludes maxDeg cands acc) :
+    x ∈ acc ∨ x ∈ cands := by
+  induction cands generalizing acc with
+  | nil => exact Or.inl hx
+  | cons w rest ih =>
+    unfold sortedRobustPruneLoop at hx
+    split at hx
+    · split at hx
+      · rcases ih acc hx with h | h
+        · exact Or.inl h
+        · exact Or.inr (List.mem_cons_of_mem w h)
+      · rcases ih (acc ++ [w]) hx with h | h
+        · rcases List.mem_append.mp h with h1 | h2
+          · exact Or.inl h1
+          · simp at h2
+            exact Or.inr (h2 ▸ List.mem_cons_self ..)
+        · exact Or.inr (List.mem_cons_of_mem w h)
+    · exact Or.inl hx
+
+/-- Degree cap and in-place subset soundness of `sortedRobustPrune`:
+    in-place α-pruning returns at most `maxDeg` edges and never invents phantom edges. -/
+theorem alpha_prune_degree_and_subset {V : Type}
+    (occludes : V → V → Bool) (maxDeg : Nat) (cands : List V) :
+    (sortedRobustPrune occludes maxDeg cands).length ≤ maxDeg ∧
+    (∀ x, x ∈ sortedRobustPrune occludes maxDeg cands → x ∈ cands) := by
+  refine ⟨sortedRobustPruneLoop_length_le occludes maxDeg cands [] (Nat.zero_le _), ?_⟩
+  intro x hx
+  rcases sortedRobustPruneLoop_subset occludes maxDeg cands [] x hx with h | h
+  · simp at h
+  · exact h
+
+/-- Nested α-Reachability Monotonicity (`arXiv:2602.08097` Def. 2.1):
+    if `α1 ≤ α2` (`α1Num / α1Den ≤ α2Num / α2Den` with positive denominators),
+    then any `α2`-reachable neighbor step (`d(y, z) * α2 ≤ d(p, z)`) automatically
+    satisfies the `α1`-reachability invariant (`d(y, z) * α1 ≤ d(p, z)`). -/
+theorem alpha_reachable_monotone
+    (α1Num α1Den α2Num α2Den dyz dpz : Nat)
+    (hden1 : 0 < α1Den) (hden2 : 0 < α2Den)
+    (hle : α1Num * α2Den ≤ α2Num * α1Den)
+    (hreach2 : dyz * α2Num ≤ dpz * α2Den) :
+    dyz * α1Num ≤ dpz * α1Den :=
+  alpha_prune_occlusion_monotone α1Num α1Den α2Num α2Den dyz dpz hden1 hden2 hle hreach2
+
+/-- Repaired Theorem 3.2 Part 1 (`arXiv:2602.08097` §3.2):
+    In any metric space (`dxz ≤ dxy + dyz`), if the input graph is SORTED `α1`-reachable
+    (`dyz * α1 ≤ dpz` AND `dpy ≤ dpz`) and `RP-Tuning` prunes with parameter `α2`
+    (`dxy * α2 ≤ dpy`), then the surviving neighbor `x` satisfies:
+      `dxz * (α1 * α2) ≤ dpz * (α1 + α2)`
+    i.e., exact output reachability `α_out = (α1 * α2) / (α1 + α2) = 1 / (1/α1 + 1/α2)`.
+    Note how the sorted hypothesis `dpy ≤ dpz` (omitted in the literal preprint) is
+    used directly to chain `dxy * α2 ≤ dpy ≤ dpz`. -/
+theorem rp_tuning_sorted_general_reachability_bound
+    (α1 α2 dxy dyz dxz dpy dpz : Nat)
+    (htri : dxz ≤ dxy + dyz)
+    (hreach : dyz * α1 ≤ dpz)
+    (hsorted : dpy ≤ dpz)
+    (hprune : dxy * α2 ≤ dpy) :
+    dxz * (α1 * α2) ≤ dpz * (α1 + α2) := by
+  have h1 : dxy * (α1 * α2) ≤ dpz * α1 := by
+    have ha : dxy * α2 ≤ dpz := Nat.le_trans hprune hsorted
+    have hb : (dxy * α2) * α1 ≤ dpz * α1 := Nat.mul_le_mul_right α1 ha
+    have hc : dxy * (α1 * α2) = (dxy * α2) * α1 := by
+      rw [Nat.mul_comm α1 α2, ← Nat.mul_assoc]
+    omega
+  have h2 : dyz * (α1 * α2) ≤ dpz * α2 := by
+    have hb : (dyz * α1) * α2 ≤ dpz * α2 := Nat.mul_le_mul_right α2 hreach
+    have hc : dyz * (α1 * α2) = (dyz * α1) * α2 := by rw [← Nat.mul_assoc]
+    omega
+  have h3 : dxz * (α1 * α2) ≤ (dxy + dyz) * (α1 * α2) :=
+    Nat.mul_le_mul_right (α1 * α2) htri
+  rw [Nat.add_mul] at h3
+  rw [Nat.mul_add]
+  omega
+
+/-- Exact Erratum Witness for Theorem 3.1 (`arXiv:2602.08097` Formalization Note 1):
+    The preprint prints the unsorted `RP-Tuning` reachability as
+      `1 / (1/α1 + 1/α2 + 1) = (α1 * α2) / (α1 + α2 + α1 * α2)`
+    instead of the true reciprocal `(α1 * α2) / (α1 + α2 + 1)`.
+    For all `α1 ≥ 2, α2 ≥ 2`, the literal printed denominator strictly exceeds the
+    true denominator, proving the literal formula strictly underestimates reachability. -/
+theorem rp_tuning_unsorted_paper_typo_witness (α1 α2 : Nat)
+    (h1 : 2 ≤ α1) (h2 : 2 ≤ α2) :
+    (α1 * α2) * (α1 + α2 + 1) < (α1 * α2) * (α1 + α2 + α1 * α2) := by
+  have hprod : 4 ≤ α1 * α2 := Nat.mul_le_mul h1 h2
+  have hlt : α1 + α2 + 1 < α1 + α2 + α1 * α2 := by omega
+  exact Nat.mul_lt_mul_of_pos_left hlt (by omega)
+
 end VeriCSystems
