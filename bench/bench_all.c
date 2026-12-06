@@ -235,7 +235,7 @@ int main(void) {
         printf("%-28s | %6.1f M/s (%4.1fns) | %.2f bits/key      | (static)\n",
                "4. Binary Fuse 8-bit",
                (double)Q / dt_vs / 1e6, dt_vs / (double)Q * 1e9,
-               (double)bf.array_len * 8.0 / (double)N);
+               (double)vs_binary_fuse_size_bytes(&bf) * 8.0 / (double)N);
         vs_binary_fuse_free(&bf);
         free(keys);
     }

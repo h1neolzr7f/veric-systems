@@ -25,6 +25,11 @@
  *      (d_min >= 2), keeps one key and abandons the rest to unlock degree-1 cascades,
  *      and stores opportunistic remainder A' with optimal auxiliary width G* = F + ceil(log2(1/alpha)).
  *
+ * Production Hardening (v1.2):
+ *   - Compact byte-addressed `table8` storage for `fp_bits <= 8` (~9.44 bits/key instead of 18.87).
+ *   - Automatic non-mutating key deduplication so duplicate/triplicate keys never cause build failure.
+ *   - O(1) amortized degree-bucket + circular-cursor 2-core selection (eliminating O(N^2) scaling cliff).
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -60,8 +65,80 @@ static inline uint64_t vs_fz_mul_hi(uint64_t a, uint64_t b) {
 #endif
 }
 
+/* Self-contained O(n) non-mutating deduplication of `keys[0..n-1]`.
+ * Uses 1-pass strictly-increasing fast path + constant-byte-skipping 8-bit LSD radix sort.
+ * Returns freshly allocated deduplicated buffer (caller frees), setting `*out_n`. */
+static inline uint64_t *vs_fz_dedup_keys(const uint64_t *keys, size_t n, size_t *out_n) {
+    if (n == 0u) {
+        *out_n = 0u;
+        return NULL;
+    }
+    uint64_t *a = (uint64_t *)malloc(n * sizeof(uint64_t));
+    if (!a) return NULL;
+
+    uint64_t first = keys[0];
+    uint64_t diff_mask = 0ULL;
+    int strictly_inc = 1;
+    a[0] = first;
+    for (size_t i = 1u; i < n; ++i) {
+        uint64_t v = keys[i];
+        a[i] = v;
+        diff_mask |= (v ^ first);
+        if (v <= keys[i - 1u]) strictly_inc = 0;
+    }
+    if (strictly_inc) {
+        *out_n = n;
+        return a;
+    }
+    if (diff_mask == 0ULL) {
+        *out_n = 1u;
+        return a;
+    }
+
+    uint64_t *b = (uint64_t *)malloc(n * sizeof(uint64_t));
+    if (!b) {
+        free(a);
+        return NULL;
+    }
+
+    uint64_t *src = a;
+    uint64_t *dst = b;
+    for (unsigned pass = 0u; pass < 8u; ++pass) {
+        unsigned shift = pass * 8u;
+        if (((diff_mask >> shift) & 0xFFULL) == 0ULL) continue;
+        size_t counts[256];
+        memset(counts, 0, sizeof(counts));
+        for (size_t i = 0u; i < n; ++i) {
+            counts[(src[i] >> shift) & 0xFFu]++;
+        }
+        size_t sum = 0u;
+        for (size_t c = 0u; c < 256u; ++c) {
+            size_t cnt = counts[c];
+            counts[c] = sum;
+            sum += cnt;
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            uint64_t v = src[i];
+            dst[counts[(v >> shift) & 0xFFu]++] = v;
+        }
+        uint64_t *tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+
+    size_t u = 1u;
+    for (size_t i = 1u; i < n; ++i) {
+        if (src[i] != src[u - 1u]) {
+            src[u++] = src[i];
+        }
+    }
+    free(dst);
+    *out_n = u;
+    return src;
+}
+
 /* =========================================================================
- * 3-Wise Binary Fuse Filter (8-bit or 16-bit fingerprints)
+ * 3-Wise Binary Fuse Filter (8-bit compact uint8_t or 16-bit uint16_t)
  * ========================================================================= */
 
 typedef struct {
@@ -71,13 +148,22 @@ typedef struct {
     uint32_t seg_count;
     uint32_t seg_count_len;
     uint32_t array_len;
-    uint8_t  fp_bits; /* 8 or 16 */
-    uint16_t *table;
+    uint8_t  fp_bits;  /* 8 or 16 */
+    uint8_t  *table8;  /* Allocated when fp_bits <= 8 (1 byte/slot -> ~9.44 bits/key) */
+    uint16_t *table16; /* Allocated when fp_bits > 8 (2 bytes/slot -> ~18.87 bits/key) */
 } vs_binary_fuse_t;
+
+static inline size_t vs_binary_fuse_size_bytes(const vs_binary_fuse_t *bf) {
+    if (!bf) return 0u;
+    if (bf->table8) return (size_t)bf->array_len * sizeof(uint8_t);
+    if (bf->table16) return (size_t)bf->array_len * sizeof(uint16_t);
+    return 0u;
+}
 
 static inline void vs_binary_fuse_free(vs_binary_fuse_t *bf) {
     if (!bf) return;
-    free(bf->table);
+    free(bf->table8);
+    free(bf->table16);
     memset(bf, 0, sizeof(*bf));
 }
 
@@ -109,12 +195,13 @@ static inline uint32_t vs_bf_calc_seg_len(size_t n) {
     return 1u << (unsigned)exp;
 }
 
-/* Build 3-wise Binary Fuse Filter over `keys[0..n-1]`.
- * `fp_bits` must be 8 or 16. Returns 0 on success, -1 on failure. */
-static inline int vs_binary_fuse_build(vs_binary_fuse_t *bf,
-                                       const uint64_t *keys,
-                                       size_t n,
-                                       uint8_t fp_bits) {
+/* Internal core builder assuming `keys[0..n-1]` are either unique (`is_unique != 0`)
+ * or deduplicated automatically on first peeling failure (`is_unique == 0`). */
+static inline int vs_binary_fuse_build_internal(vs_binary_fuse_t *bf,
+                                                const uint64_t *keys,
+                                                size_t n,
+                                                uint8_t fp_bits,
+                                                int is_unique) {
     memset(bf, 0, sizeof(*bf));
     bf->fp_bits = (fp_bits <= 8u) ? 8u : 16u;
     if (n == 0u) {
@@ -123,8 +210,12 @@ static inline int vs_binary_fuse_build(vs_binary_fuse_t *bf,
         bf->seg_count = 3u;
         bf->seg_count_len = 1u;
         bf->array_len = 3u;
-        bf->table = (uint16_t *)calloc(3u, sizeof(uint16_t));
-        return bf->table ? 0 : -1;
+        if (bf->fp_bits <= 8u) {
+            bf->table8 = (uint8_t *)calloc(3u, sizeof(uint8_t));
+            return bf->table8 ? 0 : -1;
+        }
+        bf->table16 = (uint16_t *)calloc(3u, sizeof(uint16_t));
+        return bf->table16 ? 0 : -1;
     }
 
     double factor = (n < 100u) ? 1.50 : ((n < 10000u) ? 1.25 : 1.15);
@@ -146,9 +237,16 @@ static inline int vs_binary_fuse_build(vs_binary_fuse_t *bf,
     uint32_t *alone = (uint32_t *)malloc(array_len * sizeof(uint32_t));
     uint64_t *rev_hash = (uint64_t *)malloc(n * sizeof(uint64_t));
     uint32_t *rev_slot = (uint32_t *)malloc(n * sizeof(uint32_t));
-    bf->table = (uint16_t *)calloc(array_len, sizeof(uint16_t));
+    int table_ok = 0;
+    if (bf->fp_bits <= 8u) {
+        bf->table8 = (uint8_t *)calloc(array_len, sizeof(uint8_t));
+        table_ok = (bf->table8 != NULL);
+    } else {
+        bf->table16 = (uint16_t *)calloc(array_len, sizeof(uint16_t));
+        table_ok = (bf->table16 != NULL);
+    }
 
-    if (!xor_mask || !counts || !alone || !rev_hash || !rev_slot || !bf->table) {
+    if (!xor_mask || !counts || !alone || !rev_hash || !rev_slot || !table_ok) {
         free(xor_mask); free(counts); free(alone); free(rev_hash); free(rev_slot);
         vs_binary_fuse_free(bf);
         return -1;
@@ -196,18 +294,47 @@ static inline int vs_binary_fuse_build(vs_binary_fuse_t *bf,
         }
 
         if (peeled == n) {
-            memset(bf->table, 0, array_len * sizeof(uint16_t));
-            for (size_t idx = n; idx > 0u; --idx) {
-                uint64_t h = rev_hash[idx - 1u];
-                uint32_t primary = rev_slot[idx - 1u];
-                uint32_t h0, h1, h2;
-                vs_bf_locations(bf, h, &h0, &h1, &h2);
-                uint16_t fp = vs_bf_fingerprint(h, bf->fp_bits);
-                uint16_t acc = fp ^ bf->table[h0] ^ bf->table[h1] ^ bf->table[h2];
-                /* primary currently holds 0, so setting it to acc makes XOR sum == fp! */
-                bf->table[primary] = acc;
+            if (bf->table8) {
+                memset(bf->table8, 0, array_len * sizeof(uint8_t));
+                for (size_t idx = n; idx > 0u; --idx) {
+                    uint64_t h = rev_hash[idx - 1u];
+                    uint32_t primary = rev_slot[idx - 1u];
+                    uint32_t h0, h1, h2;
+                    vs_bf_locations(bf, h, &h0, &h1, &h2);
+                    uint8_t fp = (uint8_t)((h ^ (h >> 32)) & 0xFFULL);
+                    bf->table8[primary] = (uint8_t)(fp ^ bf->table8[h0] ^ bf->table8[h1] ^ bf->table8[h2]);
+                }
+            } else {
+                memset(bf->table16, 0, array_len * sizeof(uint16_t));
+                for (size_t idx = n; idx > 0u; --idx) {
+                    uint64_t h = rev_hash[idx - 1u];
+                    uint32_t primary = rev_slot[idx - 1u];
+                    uint32_t h0, h1, h2;
+                    vs_bf_locations(bf, h, &h0, &h1, &h2);
+                    uint16_t fp = (uint16_t)((h ^ (h >> 32)) & 0xFFFFULL);
+                    bf->table16[primary] = (uint16_t)(fp ^ bf->table16[h0] ^ bf->table16[h1] ^ bf->table16[h2]);
+                }
             }
             success = 1;
+        } else if (attempt == 0u && !is_unique) {
+            /* Duplicate keys form unpeelable 2-cores on every seed! Deduplicate once
+             * on the first failure (zero overhead on clean unique key sets). */
+            size_t u_n = 0u;
+            uint64_t *uniq = vs_fz_dedup_keys(keys, n, &u_n);
+            if (!uniq) {
+                free(xor_mask); free(counts); free(alone); free(rev_hash); free(rev_slot);
+                vs_binary_fuse_free(bf);
+                return -1;
+            }
+            if (u_n < n) {
+                free(xor_mask); free(counts); free(alone); free(rev_hash); free(rev_slot);
+                vs_binary_fuse_free(bf);
+                int rc = vs_binary_fuse_build_internal(bf, uniq, u_n, fp_bits, 1);
+                free(uniq);
+                return rc;
+            }
+            free(uniq);
+            is_unique = 1;
         }
     }
 
@@ -219,14 +346,30 @@ static inline int vs_binary_fuse_build(vs_binary_fuse_t *bf,
     return 0;
 }
 
+/* Build 3-wise Binary Fuse Filter over `keys[0..n-1]` (safely tolerates duplicate keys).
+ * `fp_bits` must be 8 or 16. Returns 0 on success, -1 on failure. */
+static inline int vs_binary_fuse_build(vs_binary_fuse_t *bf,
+                                       const uint64_t *keys,
+                                       size_t n,
+                                       uint8_t fp_bits) {
+    return vs_binary_fuse_build_internal(bf, keys, n, fp_bits, 0);
+}
+
 static inline int vs_binary_fuse_contains(const vs_binary_fuse_t *bf, uint64_t key) {
-    if (!bf->table) return 0;
     uint64_t h = vs_fz_mix64(key, bf->seed);
     uint32_t h0, h1, h2;
     vs_bf_locations(bf, h, &h0, &h1, &h2);
-    uint16_t fp = vs_bf_fingerprint(h, bf->fp_bits);
-    uint16_t got = bf->table[h0] ^ bf->table[h1] ^ bf->table[h2];
-    return got == fp;
+    if (bf->table8) {
+        uint8_t fp = (uint8_t)((h ^ (h >> 32)) & 0xFFULL);
+        uint8_t got = (uint8_t)(bf->table8[h0] ^ bf->table8[h1] ^ bf->table8[h2]);
+        return got == fp;
+    }
+    if (bf->table16) {
+        uint16_t fp = (uint16_t)((h ^ (h >> 32)) & 0xFFFFULL);
+        uint16_t got = (uint16_t)(bf->table16[h0] ^ bf->table16[h1] ^ bf->table16[h2]);
+        return got == fp;
+    }
+    return 0;
 }
 
 /* =========================================================================
@@ -247,6 +390,13 @@ typedef struct {
     int              has_aux;
 } vs_zor_filter_t;
 
+static inline size_t vs_zor_size_bytes(const vs_zor_filter_t *zf) {
+    if (!zf) return 0u;
+    size_t sz = vs_binary_fuse_size_bytes(&zf->main_stage);
+    if (zf->has_aux) sz += vs_binary_fuse_size_bytes(&zf->aux_stage);
+    return sz;
+}
+
 static inline void vs_zor_free(vs_zor_filter_t *zf) {
     if (!zf) return;
     vs_binary_fuse_free(&zf->main_stage);
@@ -264,7 +414,9 @@ static inline uint8_t vs_zor_optimal_aux_bits(uint8_t main_bits, double alpha) {
 }
 
 /* Build deterministic zero-retry ZOR filter at caller-specified density `overhead_ratio`
- * (e.g., 1.05 or even 0.98 to force 2-core intervention!). Guarantees ZERO false negatives! */
+ * (e.g., 1.05 or even 0.98 to force 2-core intervention!). Safely deduplicates input keys
+ * without mutating `keys`, uses compact `table8` for 8-bit fingerprints, and selects 2-core
+ * intervention vertices in O(1) amortized time. Guarantees ZERO false negatives! */
 static inline int vs_zor_build(vs_zor_filter_t *zf,
                                const uint64_t *keys,
                                size_t n,
@@ -273,13 +425,22 @@ static inline int vs_zor_build(vs_zor_filter_t *zf,
     memset(zf, 0, sizeof(*zf));
     if (n == 0u) return 0;
 
+    /* Safely deduplicate input keys (preserves const `keys`, prevents duplicate 2-cores
+     * and guarantees strictly distinct keys passed into `aux_stage`). */
+    size_t u_n = 0u;
+    uint64_t *uniq = vs_fz_dedup_keys(keys, n, &u_n);
+    if (!uniq || u_n == 0u) {
+        free(uniq);
+        return -1;
+    }
+
     vs_binary_fuse_t *bf = &zf->main_stage;
     bf->fp_bits = (main_fp_bits <= 8u) ? 8u : 16u;
     bf->seed = 0x243f6a8885a308d3ULL;
 
-    uint32_t seg_len = vs_bf_calc_seg_len(n);
-    if (seg_len > 64u && n < 2000u) seg_len = 16u;
-    uint32_t target = (uint32_t)ceil((double)n * overhead_ratio);
+    uint32_t seg_len = vs_bf_calc_seg_len(u_n);
+    if (seg_len > 64u && u_n < 2000u) seg_len = 16u;
+    uint32_t target = (uint32_t)ceil((double)u_n * overhead_ratio);
     uint32_t seg_count = (target + seg_len - 1u) / seg_len;
     if (seg_count < 3u) seg_count = 3u;
     uint32_t array_len = seg_count * seg_len;
@@ -289,33 +450,47 @@ static inline int vs_zor_build(vs_zor_filter_t *zf,
     bf->seg_count = seg_count;
     bf->seg_count_len = (seg_count - 2u) * seg_len;
     bf->array_len = array_len;
-    bf->table = (uint16_t *)calloc(array_len, sizeof(uint16_t));
-    if (!bf->table) return -1;
+
+    int table_ok = 0;
+    if (bf->fp_bits <= 8u) {
+        bf->table8 = (uint8_t *)calloc(array_len, sizeof(uint8_t));
+        table_ok = (bf->table8 != NULL);
+    } else {
+        bf->table16 = (uint16_t *)calloc(array_len, sizeof(uint16_t));
+        table_ok = (bf->table16 != NULL);
+    }
+    if (!table_ok) {
+        free(uniq);
+        return -1;
+    }
 
     /* Explicit incidence lists for deterministic 2-core intervention (required by §2.8:
      * count+XOR cannot identify incident keys when degree >= 2). */
-    uint64_t *hashes = (uint64_t *)malloc(n * sizeof(uint64_t));
-    uint32_t *k_loc = (uint32_t *)malloc(n * 3u * sizeof(uint32_t));
+    uint64_t *hashes = (uint64_t *)malloc(u_n * sizeof(uint64_t));
+    uint32_t *k_loc = (uint32_t *)malloc(u_n * 3u * sizeof(uint32_t));
     uint32_t *deg = (uint32_t *)calloc(array_len, sizeof(uint32_t));
     uint32_t *cell_off = (uint32_t *)malloc((array_len + 1u) * sizeof(uint32_t));
     uint32_t *cell_cur = (uint32_t *)malloc(array_len * sizeof(uint32_t));
-    uint32_t *adj = (uint32_t *)malloc(n * 3u * sizeof(uint32_t));
-    uint8_t  *key_state = (uint8_t *)calloc(n, sizeof(uint8_t)); /* 0=active, 1=peeled, 2=abandoned */
-    uint32_t *deg1_q = (uint32_t *)malloc((array_len + n) * sizeof(uint32_t));
-    uint32_t *rev_key = (uint32_t *)malloc(n * sizeof(uint32_t));
-    uint32_t *rev_slot = (uint32_t *)malloc(n * sizeof(uint32_t));
-    uint64_t *abandoned = (uint64_t *)malloc(n * sizeof(uint64_t));
+    uint32_t *adj = (uint32_t *)malloc(u_n * 3u * sizeof(uint32_t));
+    uint8_t  *key_state = (uint8_t *)calloc(u_n, sizeof(uint8_t)); /* 0=active, 1=peeled, 2=abandoned */
+    uint32_t *deg1_q = (uint32_t *)malloc(array_len * sizeof(uint32_t));
+    uint32_t *deg3_q = (uint32_t *)malloc(array_len * sizeof(uint32_t));
+    uint32_t *rev_key = (uint32_t *)malloc(u_n * sizeof(uint32_t));
+    uint32_t *rev_slot = (uint32_t *)malloc(u_n * sizeof(uint32_t));
+    uint64_t *abandoned = (uint64_t *)malloc(u_n * sizeof(uint64_t));
 
     if (!hashes || !k_loc || !deg || !cell_off || !cell_cur ||
-        !adj || !key_state || !deg1_q || !rev_key || !rev_slot || !abandoned) {
+        !adj || !key_state || !deg1_q || !deg3_q || !rev_key || !rev_slot || !abandoned) {
+        free(uniq);
         free(hashes); free(k_loc); free(deg); free(cell_off); free(cell_cur);
-        free(adj); free(key_state); free(deg1_q); free(rev_key); free(rev_slot); free(abandoned);
+        free(adj); free(key_state); free(deg1_q); free(deg3_q);
+        free(rev_key); free(rev_slot); free(abandoned);
         vs_zor_free(zf);
         return -1;
     }
 
-    for (size_t i = 0u; i < n; ++i) {
-        hashes[i] = vs_fz_mix64(keys[i], bf->seed);
+    for (size_t i = 0u; i < u_n; ++i) {
+        hashes[i] = vs_fz_mix64(uniq[i], bf->seed);
         uint32_t h0, h1, h2;
         vs_bf_locations(bf, hashes[i], &h0, &h1, &h2);
         k_loc[3u * i + 0u] = h0;
@@ -329,26 +504,36 @@ static inline int vs_zor_build(vs_zor_filter_t *zf,
         cell_off[u + 1u] = cell_off[u] + deg[u];
         cell_cur[u] = cell_off[u];
     }
-    for (size_t i = 0u; i < n; ++i) {
+    for (size_t i = 0u; i < u_n; ++i) {
         for (int t = 0; t < 3; ++t) {
             uint32_t u = k_loc[3u * i + (size_t)t];
             adj[cell_cur[u]++] = (uint32_t)i;
         }
     }
 
-    size_t q_len = 0u;
+    /* `cell_cur` is dead after CSR construction: reuse it as `deg2_q` (0 extra bytes!).
+     * Because degrees only ever decrement by 1, each cell enters deg1_q, deg2_q, deg3_q
+     * at most once -> strictly O(array_len) total pushes & pops across the entire build! */
+    uint32_t *deg2_q = cell_cur;
+    size_t q1_len = 0u;
+    size_t q2_len = 0u;
+    size_t q3_len = 0u;
     for (uint32_t u = 0u; u < array_len; ++u) {
-        if (deg[u] == 1u) deg1_q[q_len++] = u;
+        uint32_t d = deg[u];
+        if (d == 1u) deg1_q[q1_len++] = u;
+        else if (d == 2u) deg2_q[q2_len++] = u;
+        else if (d == 3u) deg3_q[q3_len++] = u;
     }
 
     size_t peeled = 0u;
     size_t ab_len = 0u;
-    size_t active_remaining = n;
+    size_t active_remaining = u_n;
+    uint32_t scan_cur = 0u; /* Circular cursor for deg >= 4 fallback (O(1) amortized) */
 
     while (active_remaining > 0u) {
         /* Standard peeling cascade while degree-1 cells exist */
-        while (q_len > 0u) {
-            uint32_t u = deg1_q[--q_len];
+        while (q1_len > 0u) {
+            uint32_t u = deg1_q[--q1_len];
             if (deg[u] != 1u) continue;
             /* Find the unique active key incident to u */
             uint32_t found_k = UINT32_MAX;
@@ -366,21 +551,49 @@ static inline int vs_zor_build(vs_zor_filter_t *zf,
 
             for (int t = 0; t < 3; ++t) {
                 uint32_t v = k_loc[3u * found_k + (size_t)t];
-                deg[v]--;
-                if (deg[v] == 1u) deg1_q[q_len++] = v;
+                uint32_t nd = --deg[v];
+                if (nd <= 3u) {
+                    if (nd == 1u) deg1_q[q1_len++] = v;
+                    else if (nd == 2u) deg2_q[q2_len++] = v;
+                    else if (nd == 3u) deg3_q[q3_len++] = v;
+                }
             }
         }
 
         if (active_remaining == 0u) break;
 
-        /* Deterministic ZOR 2-core intervention: find minimal-degree active cell (deg >= 2). */
+        /* O(1) amortized deterministic ZOR 2-core intervention:
+         * 1. Prefer deg == 2 bucket (O(1) amortized pop).
+         * 2. Else prefer deg == 3 bucket (O(1) amortized pop).
+         * 3. Else advance circular cursor scan_cur (deg >= 4) with bounded 32-cell min-degree lookahead. */
         uint32_t best_u = UINT32_MAX;
-        uint32_t best_d = UINT32_MAX;
-        for (uint32_t u = 0u; u < array_len; ++u) {
-            if (deg[u] >= 2u && deg[u] < best_d) {
-                best_d = deg[u];
-                best_u = u;
-                if (best_d == 2u) break;
+        while (q2_len > 0u) {
+            uint32_t u = deg2_q[--q2_len];
+            if (deg[u] == 2u) { best_u = u; break; }
+        }
+        if (best_u == UINT32_MAX) {
+            while (q3_len > 0u) {
+                uint32_t u = deg3_q[--q3_len];
+                if (deg[u] == 3u) { best_u = u; break; }
+            }
+        }
+        if (best_u == UINT32_MAX) {
+            uint32_t best_d = UINT32_MAX;
+            uint32_t found_live = 0u;
+            for (uint32_t steps = 0u; steps < array_len; ++steps) {
+                uint32_t u = scan_cur;
+                scan_cur++;
+                if (scan_cur == array_len) scan_cur = 0u;
+                uint32_t d = deg[u];
+                if (d >= 2u) {
+                    if (d < best_d) {
+                        best_d = d;
+                        best_u = u;
+                        if (best_d <= 4u) break;
+                    }
+                    found_live++;
+                    if (found_live >= 32u) break;
+                }
             }
         }
         if (best_u == UINT32_MAX) break;
@@ -396,25 +609,42 @@ static inline int vs_zor_build(vs_zor_filter_t *zf,
             }
             key_state[k] = 2u;
             active_remaining--;
-            abandoned[ab_len++] = keys[k];
+            abandoned[ab_len++] = uniq[k];
             for (int t = 0; t < 3; ++t) {
                 uint32_t v = k_loc[3u * k + (size_t)t];
-                deg[v]--;
-                if (deg[v] == 1u) deg1_q[q_len++] = v;
+                uint32_t nd = --deg[v];
+                if (nd <= 3u) {
+                    if (nd == 1u) deg1_q[q1_len++] = v;
+                    else if (nd == 2u) deg2_q[q2_len++] = v;
+                    else if (nd == 3u) deg3_q[q3_len++] = v;
+                }
             }
         }
     }
 
     /* Reverse back-substitution for all peeled keys (exact zero FN on S \ A). */
-    for (size_t idx = peeled; idx > 0u; --idx) {
-        uint32_t k = rev_key[idx - 1u];
-        uint32_t primary = rev_slot[idx - 1u];
-        uint64_t h = hashes[k];
-        uint32_t h0 = k_loc[3u * k + 0u];
-        uint32_t h1 = k_loc[3u * k + 1u];
-        uint32_t h2 = k_loc[3u * k + 2u];
-        uint16_t fp = vs_bf_fingerprint(h, bf->fp_bits);
-        bf->table[primary] = fp ^ bf->table[h0] ^ bf->table[h1] ^ bf->table[h2];
+    if (bf->table8) {
+        for (size_t idx = peeled; idx > 0u; --idx) {
+            uint32_t k = rev_key[idx - 1u];
+            uint32_t primary = rev_slot[idx - 1u];
+            uint64_t h = hashes[k];
+            uint32_t h0 = k_loc[3u * k + 0u];
+            uint32_t h1 = k_loc[3u * k + 1u];
+            uint32_t h2 = k_loc[3u * k + 2u];
+            uint8_t fp = (uint8_t)((h ^ (h >> 32)) & 0xFFULL);
+            bf->table8[primary] = (uint8_t)(fp ^ bf->table8[h0] ^ bf->table8[h1] ^ bf->table8[h2]);
+        }
+    } else {
+        for (size_t idx = peeled; idx > 0u; --idx) {
+            uint32_t k = rev_key[idx - 1u];
+            uint32_t primary = rev_slot[idx - 1u];
+            uint64_t h = hashes[k];
+            uint32_t h0 = k_loc[3u * k + 0u];
+            uint32_t h1 = k_loc[3u * k + 1u];
+            uint32_t h2 = k_loc[3u * k + 2u];
+            uint16_t fp = (uint16_t)((h ^ (h >> 32)) & 0xFFFFULL);
+            bf->table16[primary] = (uint16_t)(fp ^ bf->table16[h0] ^ bf->table16[h1] ^ bf->table16[h2]);
+        }
     }
 
     /* Opportunistic skip (§2.4): only insert abandoned keys that fail main_stage query! */
@@ -429,14 +659,16 @@ static inline int vs_zor_build(vs_zor_filter_t *zf,
 
     int rc = 0;
     if (opp_len > 0u) {
-        double alpha = (double)opp_len / (double)n;
+        double alpha = (double)opp_len / (double)u_n;
         uint8_t aux_bits = vs_zor_optimal_aux_bits(bf->fp_bits, alpha);
-        rc = vs_binary_fuse_build(&zf->aux_stage, abandoned, opp_len, aux_bits);
+        rc = vs_binary_fuse_build_internal(&zf->aux_stage, abandoned, opp_len, aux_bits, 1);
         if (rc == 0) zf->has_aux = 1;
     }
 
+    free(uniq);
     free(hashes); free(k_loc); free(deg); free(cell_off); free(cell_cur);
-    free(adj); free(key_state); free(deg1_q); free(rev_key); free(rev_slot); free(abandoned);
+    free(adj); free(key_state); free(deg1_q); free(deg3_q);
+    free(rev_key); free(rev_slot); free(abandoned);
 
     if (rc != 0) {
         vs_zor_free(zf);

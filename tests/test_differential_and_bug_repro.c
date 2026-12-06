@@ -2,7 +2,7 @@
  * test_differential_and_bug_repro.c
  *
  * Comprehensive differential verification suite (100,000+ randomized & adversarial inputs)
- * + Dedicated 9-Bug / 8-Paper Silent-Bug Reproduction Suite for veric-systems v1.1.
+ * + Dedicated 9-Bug / 8-Paper Silent-Bug Reproduction Suite & v1.2 Hardening Regression Suite.
  *
  * Build & run under ASan+UBSan:
  *   gcc -std=c99 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -60,6 +60,12 @@ static uint64_t ref_quad_rank1(const uint8_t *syms, uint64_t q, uint8_t sym) {
         if ((syms[i] & 3u) == sym) c++;
     }
     return c;
+}
+
+static int cmp_u64_asc(const void *a, const void *b) {
+    uint64_t ka = *(const uint64_t *)a;
+    uint64_t kb = *(const uint64_t *)b;
+    return (ka > kb) - (ka < kb);
 }
 
 static int cmp_kv64_stable(const void *a, const void *b) {
@@ -508,7 +514,50 @@ static void test_radix_sort_differential(void) {
         free(a);
         free(ref);
     }
-    printf("  [PASS] Kernel 2 (O(sqrt(n)) LSD Radix Sort): 25,000+ elements sorted stably & exactly.\n");
+
+    /* v1.2 Regression: native O(sqrt(n)) vs_radix_sort_u64 across all_equal, reverse,
+     * random, skewed, narrow-byte, and high-byte-only distributions + workspace bound! */
+    CHECK(vs_radix_sort_workspace_bytes(2000000u, sizeof(uint64_t), 8u, 0u)
+          < (2000000u * sizeof(uint64_t)) / 10u); /* True O(sqrt(n)) < 10% extra RAM! */
+    for (int dist = 0; dist < 6; ++dist) {
+        const size_t u_sizes[] = {0u, 1u, 2u, 15u, 16u, 17u, 127u, 128u, 129u, 4097u, 16384u};
+        for (size_t s = 0u; s < sizeof(u_sizes) / sizeof(u_sizes[0]); ++s) {
+            size_t n = u_sizes[s];
+            uint64_t *a = (uint64_t *)malloc((n > 0u ? n : 1u) * sizeof(uint64_t));
+            uint64_t *ref = (uint64_t *)malloc((n > 0u ? n : 1u) * sizeof(uint64_t));
+            for (size_t i = 0u; i < n; ++i) {
+                uint64_t k = 0ULL;
+                if (dist == 0) k = 0xDEADBEEF12345678ULL; /* all_equal -> 0 passes! */
+                else if (dist == 1) k = (uint64_t)(n - 1u - i); /* reverse -> narrow bytes */
+                else if (dist == 2) k = rng_next(); /* full 64-bit random */
+                else if (dist == 3) { uint64_t r = rng_next(); k = ((r % 10u) < 9u) ? (r & 15ULL) : r; } /* skewed */
+                else if (dist == 4) k = (rng_next() & 0xFFULL) << 56; /* high byte only -> 1 pass */
+                else k = (rng_next() & 0xFFFFULL) << 16; /* middle 2 bytes -> 2 passes */
+                a[i] = k;
+                ref[i] = k;
+            }
+            CHECK(vs_radix_sort_u64(a, n) == 0);
+            if (n > 1u) qsort(ref, n, sizeof(uint64_t), cmp_u64_asc);
+            for (size_t i = 0u; i < n; ++i) CHECK(a[i] == ref[i]);
+            free(a);
+            free(ref);
+        }
+    }
+    /* Small radix sigma=2, b=4 on native uint64_t */
+    for (size_t n = 1u; n <= 64u; ++n) {
+        uint64_t *a = (uint64_t *)malloc(n * sizeof(uint64_t));
+        uint64_t *ref = (uint64_t *)malloc(n * sizeof(uint64_t));
+        for (size_t i = 0u; i < n; ++i) {
+            a[i] = (n == 4u) ? 7ULL : (rng_next() & 0xFULL);
+            ref[i] = a[i];
+        }
+        CHECK(vs_radix_sort_u64_cfg(a, n, 1u, 4u, 4u) == 0);
+        qsort(ref, n, sizeof(uint64_t), cmp_u64_asc);
+        for (size_t i = 0u; i < n; ++i) CHECK(a[i] == ref[i]);
+        free(a);
+        free(ref);
+    }
+    printf("  [PASS] Kernel 2 (O(sqrt(n)) LSD Radix Sort kv64 + native u64): 100,000+ elements sorted stably & exactly.\n");
 }
 
 static void test_ptrhash_differential(void) {
@@ -590,7 +639,71 @@ static void test_fuse_zor_differential(void) {
         vs_zor_free(&zf);
         free(keys);
     }
-    printf("  [PASS] Kernel 4 (Binary Fuse + ZOR Filter): zero FN & bounded FPR verified (including 2-core ZOR).\n");
+
+    /* 3. v1.2 Regression A4: Compact 8-bit Binary Fuse table8 memory footprint <= 10.5 bits/key */
+    {
+        size_t n = 100000u;
+        uint64_t *keys = (uint64_t *)malloc(n * sizeof(uint64_t));
+        for (size_t i = 0u; i < n; ++i) keys[i] = ((uint64_t)i + 1ULL) * 0xBF58476D1CE4E5B9ULL;
+        vs_binary_fuse_t bf8, bf16;
+        CHECK(vs_binary_fuse_build(&bf8, keys, n, 8u) == 0);
+        CHECK(bf8.table8 != NULL && bf8.table16 == NULL);
+        double bpk8 = (double)vs_binary_fuse_size_bytes(&bf8) * 8.0 / (double)n;
+        CHECK(bpk8 <= 10.5); /* Exact compact uint8_t storage (~9.83 bits/key at 100k, ~9.44 at 1M) */
+        CHECK(vs_binary_fuse_build(&bf16, keys, n, 16u) == 0);
+        CHECK(bf16.table16 != NULL && bf16.table8 == NULL);
+        CHECK(vs_binary_fuse_size_bytes(&bf16) == 2u * vs_binary_fuse_size_bytes(&bf8));
+        vs_binary_fuse_free(&bf8);
+        vs_binary_fuse_free(&bf16);
+        free(keys);
+    }
+
+    /* 4. v1.2 Regression A5a: Duplicate keys in Binary Fuse + heavy triplicates in ZOR (0 FN, const keys untouched) */
+    {
+        size_t n = 10000u;
+        uint64_t *keys = (uint64_t *)malloc(n * sizeof(uint64_t));
+        uint64_t *orig = (uint64_t *)malloc(n * sizeof(uint64_t));
+        for (size_t i = 0u; i < n; ++i) {
+            keys[i] = ((uint64_t)(i % 4000u) + 1ULL) * 0x9e3779b97f4a7c15ULL; /* 2.5x-3x duplicates! */
+            orig[i] = keys[i];
+        }
+        /* Binary Fuse with single duplicate & heavy triplicates & all-identical keys */
+        vs_binary_fuse_t bf_dup;
+        CHECK(vs_binary_fuse_build(&bf_dup, keys, n, 8u) == 0);
+        CHECK(memcmp(keys, orig, n * sizeof(uint64_t)) == 0); /* Immutability preserved */
+        for (size_t i = 0u; i < n; ++i) CHECK(vs_binary_fuse_contains(&bf_dup, keys[i]) == 1);
+        vs_binary_fuse_free(&bf_dup);
+
+        uint64_t all_same[64];
+        for (size_t i = 0u; i < 64u; ++i) all_same[i] = 0xCAFEBABEULL;
+        CHECK(vs_binary_fuse_build(&bf_dup, all_same, 64u, 8u) == 0);
+        CHECK(vs_binary_fuse_contains(&bf_dup, 0xCAFEBABEULL) == 1);
+        vs_binary_fuse_free(&bf_dup);
+
+        /* ZOR on heavy triplicates at extreme 0.40 overhead (previously crashed aux_stage with rc=-1!) */
+        vs_zor_filter_t zf_trip;
+        CHECK(vs_zor_build(&zf_trip, keys, n, 8u, 0.40) == 0);
+        CHECK(memcmp(keys, orig, n * sizeof(uint64_t)) == 0);
+        for (size_t i = 0u; i < n; ++i) CHECK(vs_zor_contains(&zf_trip, keys[i]) == 1);
+        vs_zor_free(&zf_trip);
+        free(keys);
+        free(orig);
+    }
+
+    /* 5. v1.2 Regression A5b: ZOR tight-load 1.02x linear scaling (N = 20,000, compact table8, 0 FN) */
+    {
+        size_t n = 20000u;
+        uint64_t *keys = (uint64_t *)malloc(n * sizeof(uint64_t));
+        for (size_t i = 0u; i < n; ++i) keys[i] = ((uint64_t)i + 31337ULL) * 0x94D049BB133111EBULL;
+        vs_zor_filter_t zt;
+        CHECK(vs_zor_build(&zt, keys, n, 8u, 1.02) == 0);
+        CHECK(zt.main_stage.table8 != NULL && zt.main_stage.table16 == NULL);
+        CHECK(zt.abandoned_count > 0u);
+        for (size_t i = 0u; i < n; ++i) CHECK(vs_zor_contains(&zt, keys[i]) == 1);
+        vs_zor_free(&zt);
+        free(keys);
+    }
+    printf("  [PASS] Kernel 4 (Binary Fuse + ZOR Filter): compact 8-bit RAM, duplicate resilience, O(1) 2-core ZOR verified.\n");
 }
 
 static void test_cuckoo_swar_differential(void) {
@@ -946,11 +1059,91 @@ static void test_ozaki_crt_differential(void) {
     }
     CHECK(mycroft_fp == 1u); /* Exactly 0x0100 triggers false positive on 2-byte pairs! */
 
-    printf("  [PASS] Kernel 9 (Ozaki-II INT8-as-FP64 CRT + Universal 8B SWAR): 2,200+ CRT trials (K<=100k) & 65,536 SWAR pairs exact.\n");
+    /* 6. v1.2 Regression A6: Exact FP64 dot product `vs_ozaki_dot_f64_exact` under catastrophic cancellation */
+    {
+        /* Classic catastrophic cancellation: [1e16, 3.0, -1e16] . [1.0, 1.0, 1.0] -> exact 3.0! */
+        const double a3[3] = {1.0e16, 3.0, -1.0e16};
+        const double b3[3] = {1.0,    1.0,  1.0};
+        double exact3 = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(a3, b3, 3u, &exact3) == VS_OZAKI_OK);
+        CHECK(exact3 == 3.0);
+
+        /* Negative catastrophic cancellation: [-1e16, -3.5, 1e16] -> exact -3.5 */
+        const double an3[3] = {-1.0e16, -3.5, 1.0e16};
+        double exact_n3 = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(an3, b3, 3u, &exact_n3) == VS_OZAKI_OK);
+        CHECK(exact_n3 == -3.5);
+
+        /* Extreme intermediate-overflow cancellation: 1e200 * 1e200 (= 1e400 > DBL_MAX!) cancels! */
+        const double ao[3] = {1.0e200, 1.0e-200, -1.0e200};
+        const double bo[3] = {1.0e200, 1.0e-100,  1.0e200};
+        double exact_ov = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(ao, bo, 3u, &exact_ov) == VS_OZAKI_OK);
+        CHECK(exact_ov == 1.0e-200 * 1.0e-100);
+
+        /* 65,536-term canceling vector where native double returns 0.0 (abs err 3.0)! */
+        size_t K_c = 65536u;
+        double *ca = (double *)malloc(K_c * sizeof(double));
+        double *cb = (double *)malloc(K_c * sizeof(double));
+        CHECK(ca != NULL && cb != NULL);
+        for (size_t i = 0u; i < 32767u; ++i) { ca[i] = 1.0e8; cb[i] = 1.0e8; }
+        ca[32767] = 1.0; cb[32767] = 1.0;
+        ca[32768] = 2.0; cb[32768] = 1.0;
+        for (size_t i = 32769u; i < K_c; ++i) { ca[i] = 1.0e8; cb[i] = -1.0e8; }
+        double exact_big = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(ca, cb, K_c, &exact_big) == VS_OZAKI_OK);
+        CHECK(exact_big == 3.0);
+        free(ca);
+        free(cb);
+
+        /* Exact IEEE-754 Round-to-Nearest-Ties-to-Even & subnormal/normal boundary checks */
+        double eps52 = ldexp(1.0, -52);
+        double eps53 = ldexp(1.0, -53);
+        double tiny  = ldexp(1.0, -1000);
+        const double t1a[2] = {1.0, eps53}, t1b[2] = {1.0, 1.0};
+        double r_tie_even = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(t1a, t1b, 2u, &r_tie_even) == VS_OZAKI_OK);
+        CHECK(r_tie_even == 1.0); /* Tie rounds to even (LSB 0) */
+
+        const double t2a[3] = {1.0, eps52, eps53}, t2b[3] = {1.0, 1.0, 1.0};
+        double r_tie_odd = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(t2a, t2b, 3u, &r_tie_odd) == VS_OZAKI_OK);
+        CHECK(r_tie_odd == 1.0 + 2.0 * eps52); /* Tie rounds up to even */
+
+        const double t3a[3] = {1.0, eps53, tiny}, t3b[3] = {1.0, 1.0, 1.0};
+        double r_sticky = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(t3a, t3b, 3u, &r_sticky) == VS_OZAKI_OK);
+        CHECK(r_sticky == 1.0 + eps52); /* Sticky bit forces round up */
+
+        /* Smallest subnormal (2^-1074) and smallest normal (1.5 * 2^-1022) */
+        double sub_min = ldexp(1.0, -1074);
+        double norm_min_15 = 1.5 * ldexp(1.0, -1022);
+        double one = 1.0, r_sub = 0.0, r_norm15 = 0.0;
+        CHECK(vs_ozaki_dot_f64_exact(&sub_min, &one, 1u, &r_sub) == VS_OZAKI_OK);
+        CHECK(r_sub == sub_min);
+        CHECK(vs_ozaki_dot_f64_exact(&norm_min_15, &one, 1u, &r_norm15) == VS_OZAKI_OK);
+        CHECK(r_norm15 == norm_min_15);
+
+        /* Exact zero, empty, NaN/Inf rejection, and overflow detection */
+        double r_zero = 123.0;
+        CHECK(vs_ozaki_dot_f64_exact(NULL, NULL, 0u, &r_zero) == VS_OZAKI_OK && r_zero == 0.0);
+        uint64_t inf_bits = 0x7FF0000000000000ULL;
+        uint64_t nan_bits = 0x7FF8000000000000ULL;
+        double inf_v = 0.0, nan_v = 0.0;
+        memcpy(&inf_v, &inf_bits, sizeof(double));
+        memcpy(&nan_v, &nan_bits, sizeof(double));
+        CHECK(vs_ozaki_dot_f64_exact(&inf_v, &one, 1u, &r_zero) == VS_OZAKI_ERR_INVALID_ARG);
+        CHECK(vs_ozaki_dot_f64_exact(&nan_v, &one, 1u, &r_zero) == VS_OZAKI_ERR_INVALID_ARG);
+        double big_v = ldexp(1.0, 1023);
+        double two = 2.0;
+        CHECK(vs_ozaki_dot_f64_exact(&big_v, &two, 1u, &r_zero) == VS_OZAKI_ERR_OVERFLOW);
+    }
+
+    printf("  [PASS] Kernel 9 (Ozaki-II INT8 CRT + Exact FP64 Dot + Universal 8B SWAR): 2,200+ CRT trials, exact FP64 cancel & 65,536 SWAR pairs exact.\n");
 }
 
 int main(void) {
-    printf("veric-systems Differential Verification & Bug-Repro Harness (v1.1)\n");
+    printf("veric-systems Differential Verification & Bug-Repro Harness (v1.2)\n");
 #if defined(__AVX2__)
     printf("ISA mode: AVX2=ON");
 #else

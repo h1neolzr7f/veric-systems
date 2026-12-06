@@ -1,13 +1,13 @@
 # veric-systems
 
-**v1.1 — Single-Header, Zero-Dependency C99+SIMD Implementations of 9 SOTA Systems Papers — Formally Backed by 41 Lean 4.36 Theorems & Fixing Silent Bugs Across 8 Original Papers.**
+**v1.2 — Single-Header, Zero-Dependency C99+SIMD Implementations of 9 SOTA Systems Papers — Formally Backed by 41 Lean 4.36 Theorems, Fixing Silent Bugs Across 8 Original Papers, and Stress-Hardened to 2M-Scale Production Workloads.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Standard](https://img.shields.io/badge/C-C99%20%2B%20AVX2%2FBMI2-brightgreen.svg)](#)
 [![Lean](https://img.shields.io/badge/Lean-4.36.0%2041%20Zero--Sorry%20Theorems-purple.svg)](lean/VeriCSystemsCore.lean)
-[![Sanitizers](https://img.shields.io/badge/ASan%20%2B%20UBSan-796%2C468%20Checks%20Pass-success.svg)](tests/test_differential_and_bug_repro.c)
+[![Sanitizers](https://img.shields.io/badge/ASan%20%2B%20UBSan-964%2C233%20Checks%20Pass-success.svg)](tests/test_differential_and_bug_repro.c)
 
-`veric-systems` packages nine state-of-the-art data structures, bit-level systems algorithms, and exact modular scientific kernels (2016–2026) into clean, drop-in, single-header C99 libraries with optional AVX2/BMI2 fast paths and portable C99 fallbacks. Every header compiles cleanly under `gcc -std=c99 -O3 -Wall -Wextra -Werror`, passes **796,468 differential & adversarial assertions** under **AddressSanitizer + UndefinedBehaviorSanitizer**, and is backed by **41 zero-dependency Lean 4.36 theorems** (zero `sorry`, zero `bv_decide`, zero `native_decide`) verifying the repaired algebraic invariants and universal `BitVec 64` bit-parallel proofs.
+`veric-systems` packages nine state-of-the-art data structures, bit-level systems algorithms, and exact modular scientific kernels (2016–2026) into clean, drop-in, single-header C99 libraries with optional AVX2/BMI2 fast paths and portable C99 fallbacks. Every header compiles cleanly under `gcc -std=c99 -O3 -Wall -Wextra -Werror`, passes **964,233 differential & adversarial assertions** under **AddressSanitizer + UndefinedBehaviorSanitizer**, and is backed by **41 zero-dependency Lean 4.36 theorems** (zero `sorry`, zero `bv_decide`, zero `native_decide`) verifying the repaired algebraic invariants and universal `BitVec 64` bit-parallel proofs.
 
 > **Scholarly Attribution & Provenance Notice**
 > This repository is an independent open-source C99/SIMD engineering implementation under the Apache-2.0 license. All underlying algorithms belong to their respective original paper authors (listed in full below), and the formal errata & counterexamples that motivated our bug fixes were discovered during the Lean 4 formalizations published by **Google DeepMind `formal-papers`** (under CC BY 4.0 adaptations of the original preprints). No endorsement by or affiliation with the original authors or Google DeepMind is implied.
@@ -21,14 +21,14 @@ Drop any single header into your project (or `#include "veric_systems.h"` for al
 | # | Header | Data Structure / Algorithm | Original Paper & Authors |
 |---|---|---|---|
 | 1 | [`vs_quadrank.h`](include/vs_quadrank.h) | **PairedBiRank16 & QuadRank16** — 64-byte cache-line 2-level binary & 4-symbol DNA rank | R. Groot Koerkamp, *QuadRank: Engineering a High Throughput Rank*, [arXiv:2602.04103](https://arxiv.org/abs/2602.04103) (2026) |
-| 2 | [`vs_radix_sort.h`](include/vs_radix_sort.h) | **$O(\sqrt{n})$-Space LSD Radix Sort** — stable block-structured in-place radix sort | R. Clausecker & F. Schintke, *Parallel $O(\sqrt{n})$ Overhead LSD Radix Sort*, [arXiv:2607.05302](https://arxiv.org/abs/2607.05302) (2026) |
+| 2 | [`vs_radix_sort.h`](include/vs_radix_sort.h) | **$O(\sqrt{n})$-Space LSD Radix Sort** — stable `kv64` + native in-place `u64` block radix sort with constant-byte pass skipping | R. Clausecker & F. Schintke, *Parallel $O(\sqrt{n})$ Overhead LSD Radix Sort*, [arXiv:2607.05302](https://arxiv.org/abs/2607.05302) (2026) |
 | 3 | [`vs_ptrhash.h`](include/vs_ptrhash.h) | **PtrHash MPHF + CacheLineEF** — Hash-Evict minimal perfect hashing & 64B Elias-Fano | R. Groot Koerkamp, *PtrHash: Minimal Perfect Hashing at RAM Throughput*, [arXiv:2502.15539](https://arxiv.org/abs/2502.15539) / SEA 2025 |
-| 4 | [`vs_fuse_zor.h`](include/vs_fuse_zor.h) | **3-Wise Binary Fuse & ZOR Filters** — static XOR peeling + deterministic zero-retry 2-core intervention | T. M. Graf & D. Lemire, *Binary Fuse Filters*, [arXiv:2201.01174](https://arxiv.org/abs/2201.01174) (2022); A. Limasset, *ZOR Filters*, [arXiv:2602.03525](https://arxiv.org/abs/2602.03525) (2026) |
+| 4 | [`vs_fuse_zor.h`](include/vs_fuse_zor.h) | **3-Wise Binary Fuse & ZOR Filters** — compact 8-bit `uint8_t` (`9.44 bpk`), duplicate-safe dedup & $O(1)$-amortized zero-retry ZOR | T. M. Graf & D. Lemire, *Binary Fuse Filters*, [arXiv:2201.01174](https://arxiv.org/abs/2201.01174) (2022); A. Limasset, *ZOR Filters*, [arXiv:2602.03525](https://arxiv.org/abs/2602.03525) (2026) |
 | 5 | [`vs_cuckoo_swar.h`](include/vs_cuckoo_swar.h) | **Windowed Cuckoo Filter (SWAR)** — arbitrary non-power-of-two capacity with universal borrow-free SWAR | J. E. Schmitz, J. Zentgraf & S. Rahmann, *Smaller and More Flexible Cuckoo Filters*, [arXiv:2505.05847](https://arxiv.org/abs/2505.05847) (2025) |
 | 6 | [`vs_sfvint.h`](include/vs_sfvint.h) | **SFVInt LEB128 Codec** — 6-byte 64-case BMI2 `_pext_u64` + SWAR bulk varint decoder, LZCNT sizing, POPCNT skip | G. Liao, Y. Liu, Y. Ding, L. Cai & J. Chen, *SFVInt*, [arXiv:2403.06898](https://arxiv.org/abs/2403.06898) (2024) |
 | 7 | [`vs_popcount.h`](include/vs_popcount.h) | **Harley-Seal AVX2/SWAR, Muła AVX2 & Lauradoux12** — high-throughput CSA popcount & Jaccard | W. Muła, N. Kurz & D. Lemire, *Faster Population Counts Using AVX2 Instructions*, [arXiv:1611.07612](https://arxiv.org/abs/1611.07612) (2016/2018) |
 | 8 | [`vs_utf8.h`](include/vs_utf8.h) | **Keiser–Lemire SIMD Lookup UTF-8 Validator** — 3-table AVX2 `vpshufb` + ASCII fast path & repaired branchy | J. Keiser & D. Lemire, *Validating UTF-8 In Less Than One Instruction Per Byte*, [arXiv:2010.03090](https://arxiv.org/abs/2010.03090) (2020/2021) |
-| 9 | [`vs_ozaki_crt.h`](include/vs_ozaki_crt.h) | **Ozaki Scheme II Centered CRT** — exact INT8-as-FP64 multi-modulus Garner-CRT dot product (`M > 2^54`) & sharp $K_{\max}$ overflow guard | *Improved Scaling for Fast Mode of Ozaki Scheme II*, [arXiv:2606.29129](https://arxiv.org/abs/2606.29129) (2026) |
+| 9 | [`vs_ozaki_crt.h`](include/vs_ozaki_crt.h) | **Ozaki Scheme II Centered CRT & Exact FP64 Dot** — GEMM-amortized INT8 CRT (`M > 2^54`), sharp $K_{\max}$ guard & exact canceling FP64 dot | *Improved Scaling for Fast Mode of Ozaki Scheme II*, [arXiv:2606.29129](https://arxiv.org/abs/2606.29129) (2026) |
 
 ---
 
@@ -50,6 +50,23 @@ Every bug below is **explicitly reproduced on its exact Lean counterexample** (s
 
 ---
 
+## v1.2 Production Hardening Highlights
+
+Stress-tested at 1M–2M scale to eliminate real-world production traps:
+
+1. **Compact 8-Bit Binary Fuse & ZOR Storage + Duplicate Resilience + Linear $O(N)$ ZOR 2-Core (`vs_fuse_zor.h`)**:
+   - **2× RAM Reduction**: 8-bit Binary Fuse & ZOR filters now store `uint8_t *table8` (1 byte/slot) instead of `uint16_t` — cutting `N = 1,000,000` actual RAM from **18.87 -> 9.44 bits/key** (and boosting 1M query throughput from **99.2 -> 129.3 M/s**).
+   - **Zero-Crash Duplicate Resilience**: Both `vs_binary_fuse_build` and `vs_zor_build` non-mutatingly deduplicate duplicate/triplicate keys via an internal $O(n)$ radix dedup pass (zero overhead on clean Binary Fuse builds), turning 1-duplicate hangs (`rc = -1`, 33× slowdown) and heavy-triplicate ZOR `aux_stage` crashes (`rc = -1`) into fast **`rc = 0`, 0 FN** builds.
+   - **Linear $O(N)$ ZOR 2-Core Scaling**: Replaced the $O(N^2)$ linear scan on each 2-core intervention with $O(1)$-amortized degree buckets (`deg2_q` reusing dead CSR storage + `deg3_q` + circular cursor), cutting tight-load `overhead_ratio = 1.02` at `N = 100k` from **188.2 ms -> 14.5 ms** (**13.0× faster**) and scaling smoothly to `N = 1,000,000` in **517 ms** (`9.31 bits/key`, 0 FN).
+2. **True In-Place $O(\sqrt{n})$ `vs_radix_sort_u64` + Constant-Byte Pass Skipping (`vs_radix_sort.h`)**:
+   - Native `uint64_t` block LSD radix sort (`vs_radix_sort_u64_cfg` / `vs_radix_sort_u64`) drops extra RAM on `N = 2,000,000` (`16 MB` input) from **33.58 MB (210%) -> 1.06 MB (6.6%)** (**31.7× less extra RAM**).
+   - 1-pass bitwise OR difference mask skips constant bytes in both `kv64` and `u64`: `all_equal` (`N = 2M`) runs **0 passes / 0 mallocs** in **2.07 ms (`kv64`, 64.9× vs `qsort`) / 0.96 ms (`u64`, 88.8× vs `qsort`)**, and 21-bit `reverse_sorted` cuts `kv64` latency **2.05×** (**152.5 -> 74.4 ms**).
+3. **Ozaki-II Production Fast Path & Exact Canceling FP64 Dot Product (`vs_ozaki_crt.h`)**:
+   - **Production GEMM-Amortized Fast Path**: Pre-reduce matrix tiles once with `vs_ozaki_reduce_mod_{u8,s8}` and call **`vs_ozaki_dot_slices_exact`** — achieving **3.40× speedup over scalar FP64** (and ~2.4–2.7 GOPS on AVX2) with Lean-certified zero wrap-around.
+   - **Arbitrary Finite FP64 Exact Dot Product**: Added **`vs_ozaki_dot_f64_exact(a, b, k, &out)`** (zero-`malloc` 4,608-bit exponent-aligned integer mantissa-slice superaccumulator, exact IEEE-754 round-to-nearest-ties-to-even `<= 0.5 ULP`), recovering exact **`3.0`** on catastrophic cancellation workloads (`[1e16, 3.0, -1e16]` and 65,536-term `±1e16` cancellation where native `double` loses all precision and returns `0.0`).
+
+---
+
 ## Benchmarks (Measured Live on Intel Core i5-8350U, GCC 13.3 `-O3`)
 
 Reproduce on your hardware via `make bench` (AVX2 + BMI2 + POPCNT) and `make bench-portable` (strict portable C99):
@@ -59,7 +76,7 @@ Reproduce on your hardware via `make bench` (AVX2 + BMI2 + POPCNT) and `make ben
 | **1. PairedBiRank16 `rank1`** (10M bits, 2M queries) | **39.6 M/s** (25.2 ns) | 25.5 M/s (39.3 ns) | 0.02 M/s (linear scan) | **2,004x** |
 | **2. $O(\sqrt{n})$ LSD Radix Sort** (500k `kv64` pairs) | **18.65 M keys/s** | 20.99 M keys/s | 5.13 M keys/s (`qsort`) | **3.64x** |
 | **3. PtrHash MPHF + CacheLineEF** (100k keys, 5M lookups) | **50.4 M/s** (19.9 ns) | 26.1 M/s (38.3 ns) | 6.9 M/s (binary search) | **7.27x** |
-| **4. 3-Wise Binary Fuse 8-bit** (100k keys, 10M queries) | **127.0 M/s** (7.9 ns) | 122.7 M/s (8.2 ns) | 9.83 bits/key | static 3-wise |
+| **4. 3-Wise Binary Fuse 8-bit** (100k keys, 10M queries) | **143.9 M/s** (6.9 ns) | 122.7 M/s (8.2 ns) | 9.83 bits/key (`uint8_t`) | compact `table8` |
 | **5. Windowed Cuckoo SWAR** (prime `W = 70,001`, 5M queries) | **108.5 M/s** (9.2 ns) | 105.0 M/s (9.5 ns) | arbitrary non-$2^k$ `W` | SWAR 4-slot |
 | **6. SFVInt Bulk LEB128 Decode** (2M mixed 1–4B varints) | **168.6 M ints/s** | 90.0 M ints/s | 134.9 M ints/s (basic) | **1.25x** |
 | **7. Harley-Seal Popcount** (4 MiB × 200 reps) | **19.29 GB/s** | 9.10 GB/s | 1.10 GB/s (Wegner) | **17.5x** |
@@ -94,7 +111,8 @@ int example(const uint8_t *buf, size_t len, const int8_t *a, const int8_t *b, si
     // 2. Count set bits at ~19.3 GB/s (AVX2 Harley-Seal CSA)
     uint64_t ones = vs_popcount_bytes(buf, len);
 
-    // 3. Exact INT8-as-FP64 multi-modulus Ozaki-II CRT dot product with K_max overflow guard
+    // 3. Exact INT8-as-FP64 Ozaki-II CRT dot product (use `vs_ozaki_dot_slices_exact` for GEMM reuse)
+    //    or `vs_ozaki_dot_f64_exact` for arbitrary canceling IEEE-754 double vectors!
     vs_ozaki_plan_t plan;
     vs_ozaki_plan_init_fp64(&plan); /* 8 moduli, M = 3.10e16 > 2^54 */
     int64_t exact_dot = 0;
