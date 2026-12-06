@@ -1,0 +1,362 @@
+/*
+ * bench_all.c — Throughput & Latency Benchmarks for all 8 veric-systems Kernels
+ *               vs. Naive Reference Baselines.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "veric_systems.h"
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static uint64_t bench_rng(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    *s = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static int cmp_kv64(const void *a, const void *b) {
+    uint64_t ka = ((const vs_kv64_t *)a)->key;
+    uint64_t kb = ((const vs_kv64_t *)b)->key;
+    return (ka > kb) - (ka < kb);
+}
+
+static uint64_t naive_popcount_bytes(const uint8_t *data, size_t n) {
+    uint64_t c = 0ULL;
+    for (size_t i = 0u; i < n; ++i) {
+        uint8_t b = data[i];
+        while (b) { b &= (uint8_t)(b - 1u); c++; }
+    }
+    return c;
+}
+
+static uint64_t naive_utf8_branchy_no_ascii(const uint8_t *s, size_t len) {
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t b0 = s[i];
+        if (b0 < 0x80u) i += 1u;
+        else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= len || (s[i + 1u] & 0xC0u) != 0x80u) return 0u;
+            i += 2u;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= len || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u) return 0u;
+            if ((b0 == 0xE0u && s[i + 1u] < 0xA0u) || (b0 == 0xEDu && s[i + 1u] >= 0xA0u)) return 0u;
+            i += 3u;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= len || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return 0u;
+            if ((b0 == 0xF0u && s[i + 1u] < 0x90u) || (b0 == 0xF4u && s[i + 1u] >= 0x90u)) return 0u;
+            i += 4u;
+        } else return 0u;
+    }
+    return 1u;
+}
+
+static volatile uint64_t g_sink = 0ULL;
+
+int main(void) {
+    uint64_t rng = 0xDEADBEEFCAFEBABEULL;
+    printf("veric-systems Benchmark Suite\n");
+#if defined(__AVX2__)
+    printf("Compiled with: AVX2");
+#else
+    printf("Compiled with: Portable C99");
+#endif
+#if defined(__BMI2__)
+    printf(" + BMI2\n\n");
+#else
+    printf("\n\n");
+#endif
+
+    printf("%-28s | %-18s | %-18s | %-10s\n", "Kernel", "veric-systems", "Baseline", "Speedup");
+    printf("------------------------------------------------------------------------------------\n");
+
+    /* 1. QuadRank / PairedBiRank16 (10M bits, 2M random rank queries) */
+    {
+        uint64_t nbits = 10000000ULL;
+        uint8_t *bits = (uint8_t *)malloc((size_t)(nbits / 8u));
+        for (size_t i = 0; i < nbits / 8u; ++i) bits[i] = (uint8_t)(bench_rng(&rng) & 0xFFu);
+        vs_paired_birank16_t br;
+        vs_paired_birank16_build(&br, bits, nbits);
+
+        size_t Q = 2000000u;
+        uint64_t *qs = (uint64_t *)malloc(Q * sizeof(uint64_t));
+        for (size_t i = 0; i < Q; ++i) qs[i] = bench_rng(&rng) % (nbits + 1u);
+
+        double t0 = now_sec();
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i < Q; ++i) acc += vs_paired_birank16_rank1(&br, qs[i]);
+        double dt_vs = now_sec() - t0;
+        g_sink ^= acc;
+
+        /* Naive linear word-popcount scan baseline (scaled over 2000 queries) */
+        size_t Q_ref = 2000u;
+        t0 = now_sec();
+        uint64_t acc_ref = 0ULL;
+        for (size_t i = 0; i < Q_ref; ++i) {
+            uint64_t q = qs[i];
+            size_t full_w = (size_t)(q / 64u);
+            uint64_t c = 0ULL;
+            for (size_t w = 0; w < full_w; ++w) {
+                uint64_t v; memcpy(&v, bits + w * 8u, 8u);
+                c += vs_popcount_u64_fast(v);
+            }
+            acc_ref += c;
+        }
+        double dt_ref = (now_sec() - t0) * ((double)Q / (double)Q_ref);
+        g_sink ^= acc_ref;
+
+        double mops = (double)Q / dt_vs / 1e6;
+        double ns_op = dt_vs / (double)Q * 1e9;
+        printf("%-28s | %6.1f M/s (%4.1fns) | %7.2f M/s        | %7.1fx\n",
+               "1. PairedBiRank16 rank1", mops, ns_op, (double)Q / dt_ref / 1e6, dt_ref / dt_vs);
+
+        vs_paired_birank16_free(&br);
+        free(qs); free(bits);
+    }
+
+    /* 2. O(sqrt(n)) LSD Radix Sort (500,000 kv64 pairs vs qsort) */
+    {
+        size_t N = 500000u;
+        vs_kv64_t *a = (vs_kv64_t *)malloc(N * sizeof(vs_kv64_t));
+        vs_kv64_t *b = (vs_kv64_t *)malloc(N * sizeof(vs_kv64_t));
+        for (size_t i = 0; i < N; ++i) {
+            a[i].key = bench_rng(&rng);
+            a[i].val = (uint64_t)i;
+            b[i] = a[i];
+        }
+        double t0 = now_sec();
+        vs_radix_sort_kv64(a, N);
+        double dt_vs = now_sec() - t0;
+
+        t0 = now_sec();
+        qsort(b, N, sizeof(vs_kv64_t), cmp_kv64);
+        double dt_ref = now_sec() - t0;
+        g_sink ^= a[N / 2u].key ^ b[N / 2u].key;
+
+        printf("%-28s | %6.2f M keys/s    | %6.2f M keys/s    | %7.2fx\n",
+               "2. O(sqrt(n)) LSD RadixSort",
+               (double)N / dt_vs / 1e6, (double)N / dt_ref / 1e6, dt_ref / dt_vs);
+        free(a); free(b);
+    }
+
+    /* 3. PtrHash MPHF + CacheLineEF (100,000 keys, 5M lookups vs binary search) */
+    {
+        size_t N = 100000u;
+        uint64_t *keys = (uint64_t *)malloc(N * sizeof(uint64_t));
+        for (size_t i = 0; i < N; ++i) keys[i] = ((uint64_t)i + 1ULL) * 0x9e3779b97f4a7c15ULL;
+        vs_ptrhash_t ph;
+        vs_ptrhash_build(&ph, keys, N);
+
+        /* Prepare sorted array for binary search baseline */
+        uint64_t *sorted = (uint64_t *)malloc(N * sizeof(uint64_t));
+        memcpy(sorted, keys, N * sizeof(uint64_t));
+        vs_radix_sort_u64(sorted, N);
+
+        size_t Q = 5000000u;
+        double t0 = now_sec();
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i < Q; ++i) acc += vs_ptrhash_index(&ph, keys[i % N]);
+        double dt_vs = now_sec() - t0;
+
+        t0 = now_sec();
+        uint64_t acc_ref = 0ULL;
+        for (size_t i = 0; i < Q; ++i) {
+            uint64_t k = keys[i % N];
+            size_t lo = 0u, hi = N;
+            while (lo < hi) {
+                size_t mid = lo + ((hi - lo) >> 1);
+                if (sorted[mid] < k) lo = mid + 1u; else hi = mid;
+            }
+            acc_ref += lo;
+        }
+        double dt_ref = now_sec() - t0;
+        g_sink ^= acc ^ acc_ref;
+
+        printf("%-28s | %6.1f M/s (%4.1fns) | %6.1f M/s (bsearch)| %7.2fx\n",
+               "3. PtrHash MPHF + CLEF",
+               (double)Q / dt_vs / 1e6, dt_vs / (double)Q * 1e9,
+               (double)Q / dt_ref / 1e6, dt_ref / dt_vs);
+        vs_ptrhash_free(&ph);
+        free(keys); free(sorted);
+    }
+
+    /* 4. Binary Fuse / ZOR Filter (100,000 keys, 10M queries) */
+    {
+        size_t N = 100000u;
+        uint64_t *keys = (uint64_t *)malloc(N * sizeof(uint64_t));
+        for (size_t i = 0; i < N; ++i) keys[i] = ((uint64_t)i + 1ULL) * 0xBF58476D1CE4E5B9ULL;
+        vs_binary_fuse_t bf;
+        vs_binary_fuse_build(&bf, keys, N, 8u);
+
+        size_t Q = 10000000u;
+        double t0 = now_sec();
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i < Q; ++i) acc += (uint64_t)vs_binary_fuse_contains(&bf, keys[i % N]);
+        double dt_vs = now_sec() - t0;
+        g_sink ^= acc;
+
+        printf("%-28s | %6.1f M/s (%4.1fns) | %.2f bits/key      | (static)\n",
+               "4. Binary Fuse 8-bit",
+               (double)Q / dt_vs / 1e6, dt_vs / (double)Q * 1e9,
+               (double)bf.array_len * 8.0 / (double)N);
+        vs_binary_fuse_free(&bf);
+        free(keys);
+    }
+
+    /* 5. Windowed Cuckoo SWAR (50,000 keys, 5M SWAR lookups) */
+    {
+        size_t W = 70001u; /* Non-power-of-two prime! */
+        size_t N = 50000u;
+        uint64_t *keys = (uint64_t *)malloc(N * sizeof(uint64_t));
+        vs_cuckoo_filter_t cf;
+        vs_cuckoo_init(&cf, W, 0x13579BDF2468ACE0ULL);
+        for (size_t i = 0; i < N; ++i) {
+            keys[i] = ((uint64_t)i + 1ULL) * 0x517cc1b727220a95ULL;
+            vs_cuckoo_insert(&cf, keys[i], 500u);
+        }
+
+        size_t Q = 5000000u;
+        double t0 = now_sec();
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i < Q; ++i) acc += (uint64_t)vs_cuckoo_contains(&cf, keys[i % N]);
+        double dt_vs = now_sec() - t0;
+        g_sink ^= acc;
+
+        printf("%-28s | %6.1f M/s (%4.1fns) | prime W=%zu       | (SWAR)\n",
+               "5. Windowed Cuckoo SWAR",
+               (double)Q / dt_vs / 1e6, dt_vs / (double)Q * 1e9, W);
+        vs_cuckoo_free(&cf);
+        free(keys);
+    }
+
+    /* 6. SFVInt Bulk LEB128 Decoder (2,000,000 realistic 1..4-byte varints vs byte-by-byte) */
+    {
+        size_t N = 2000000u;
+        uint8_t *enc = (uint8_t *)malloc(N * 5u + 16u);
+        uint64_t *out = (uint64_t *)malloc(N * sizeof(uint64_t));
+        size_t enc_len = 0u;
+        for (size_t i = 0; i < N; ++i) {
+            uint64_t r = bench_rng(&rng);
+            /* Uniformly mixed 1/2/3/4-byte varints (realistic posting-list / delta stream) */
+            unsigned width = (unsigned)(r & 3u);
+            uint64_t v = (width == 0u) ? (r & 0x7Fu) :
+                         (width == 1u) ? (0x80ULL + (r & 0x3F00u)) :
+                         (width == 2u) ? (0x4000ULL + (r & 0x1F0000u)) :
+                                         (0x200000ULL + (r & 0x0F000000u));
+            enc_len += vs_leb128_encode_u64(v, enc + enc_len);
+        }
+
+        int reps = 15;
+        double t0 = now_sec();
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&enc[0] = enc[0];
+            g_sink ^= vs_sfvint_decode_u64(enc, enc_len, out, N);
+        }
+        double dt_vs = now_sec() - t0;
+
+        t0 = now_sec();
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&enc[0] = enc[0];
+            g_sink ^= vs_leb128_decode_basic_u64(enc, enc_len, out, N);
+        }
+        double dt_ref = now_sec() - t0;
+
+        printf("%-28s | %6.1f M ints/s    | %6.1f M ints/s    | %7.2fx\n",
+               "6. SFVInt LEB128 Decode",
+               (double)N * reps / dt_vs / 1e6,
+               (double)N * reps / dt_ref / 1e6,
+               dt_ref / dt_vs);
+        free(enc); free(out);
+    }
+
+    /* 7. Harley-Seal AVX2/SWAR Popcount (4 MiB buffer x 200 reps vs Wegner loop) */
+    {
+        size_t N = 4u * 1024u * 1024u;
+        uint8_t *buf = (uint8_t *)malloc(N);
+        for (size_t i = 0; i < N; ++i) buf[i] = (uint8_t)(bench_rng(&rng) & 0xFFu);
+
+        int reps = 200;
+        double t0 = now_sec();
+        uint64_t acc = 0ULL;
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&buf[0] = buf[0];
+            acc += vs_popcount_bytes(buf, N);
+        }
+        double dt_vs = now_sec() - t0;
+
+        int ref_reps = 10;
+        t0 = now_sec();
+        uint64_t acc_ref = 0ULL;
+        for (int r = 0; r < ref_reps; ++r) {
+            *(volatile uint8_t *)&buf[0] = buf[0];
+            acc_ref += naive_popcount_bytes(buf, N);
+        }
+        double dt_ref = (now_sec() - t0) * ((double)reps / (double)ref_reps);
+        g_sink ^= acc ^ acc_ref;
+
+        double gbps_vs = ((double)N * reps) / dt_vs / 1e9;
+        double gbps_ref = ((double)N * reps) / dt_ref / 1e9;
+        printf("%-28s | %6.2f GB/s        | %6.2f GB/s        | %7.1fx\n",
+               "7. Harley-Seal Popcount", gbps_vs, gbps_ref, dt_ref / dt_vs);
+        free(buf);
+    }
+
+    /* 8. SIMD/Lookup UTF-8 Validator (4 MiB mixed UTF-8+Emoji+ASCII x 100 reps) */
+    {
+        size_t N = 4u * 1024u * 1024u;
+        uint8_t *buf = (uint8_t *)malloc(N + 8u);
+        size_t pos = 0u;
+        while (pos + 4u < N) {
+            uint64_t r = bench_rng(&rng) % 10u;
+            if (r < 6u) {
+                buf[pos++] = (uint8_t)('a' + (r % 26u));
+            } else if (r < 8u) {
+                buf[pos++] = 0xC3u; buf[pos++] = 0xA9u; /* é */
+            } else if (r < 9u) {
+                buf[pos++] = 0xE4u; buf[pos++] = 0xB8u; buf[pos++] = 0xADu; /* 中 */
+            } else {
+                buf[pos++] = 0xF0u; buf[pos++] = 0x9Fu; buf[pos++] = 0x98u; buf[pos++] = 0x80u; /* 😀 */
+            }
+        }
+
+        int reps = 100;
+        double t0 = now_sec();
+        uint64_t acc = 0ULL;
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&buf[0] = buf[0];
+            acc += (uint64_t)vs_utf8_validate(buf, pos);
+        }
+        double dt_vs = now_sec() - t0;
+
+        int ref_reps = 20;
+        t0 = now_sec();
+        uint64_t acc_ref = 0ULL;
+        for (int r = 0; r < ref_reps; ++r) {
+            *(volatile uint8_t *)&buf[0] = buf[0];
+            acc_ref += naive_utf8_branchy_no_ascii(buf, pos);
+        }
+        double dt_ref = (now_sec() - t0) * ((double)reps / (double)ref_reps);
+        g_sink ^= acc ^ acc_ref;
+
+        double gbps_vs = ((double)pos * reps) / dt_vs / 1e9;
+        double gbps_ref = ((double)pos * reps) / dt_ref / 1e9;
+        printf("%-28s | %6.2f GB/s        | %6.2f GB/s        | %7.2fx\n",
+               "8. SIMD Lookup UTF-8", gbps_vs, gbps_ref, dt_ref / dt_vs);
+        free(buf);
+    }
+
+    return 0;
+}

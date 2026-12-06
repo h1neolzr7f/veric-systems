@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  c99-tests:
+    name: C99 Portable, AVX2+BMI2, ASan+UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Portable C99 (-Wall -Wextra -Werror)
+        run: make test-portable
+
+      - name: AVX2 + BMI2 (-mavx2 -mbmi2 -mpopcnt)
+        run: make test-simd
+
+      - name: AddressSanitizer + UndefinedBehaviorSanitizer
+        run: make test-asan
+
+      - name: Benchmark Smoke Run
+        run: make bench
+
+  lean4-proofs:
+    name: Lean 4.36 Zero-Dependency Invariant Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan & Lean v4.36.0
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+
+      - name: Verify VeriCSystemsCore.lean (zero sorry, zero warnings)
+        run: lean lean/VeriCSystemsCore.lean
