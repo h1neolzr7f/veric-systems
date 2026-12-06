@@ -1,5 +1,5 @@
 /*
- * bench_all.c — Throughput & Latency Benchmarks for all 8 veric-systems Kernels
+ * bench_all.c — Throughput & Latency Benchmarks for all 9 veric-systems Kernels
  *               vs. Naive Reference Baselines.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -62,6 +62,30 @@ static uint64_t naive_utf8_branchy_no_ascii(const uint8_t *s, size_t len) {
         } else return 0u;
     }
     return 1u;
+}
+
+static int64_t naive_ozaki_crt_scalar(
+    const vs_ozaki_plan_t *plan,
+    const int8_t *a,
+    const int8_t *b,
+    size_t k
+) {
+    uint16_t res[VS_OZAKI_MAX_MODULI];
+    for (size_t j = 0u; j < plan->num_moduli; ++j) {
+        int64_t m = (int64_t)plan->moduli[j];
+        int64_t acc = 0;
+        for (size_t i = 0u; i < k; ++i) {
+            int64_t ra = ((int64_t)a[i]) % m;
+            int64_t rb = ((int64_t)b[i]) % m;
+            acc += ra * rb;
+        }
+        acc %= m;
+        if (acc < 0) acc += m;
+        res[j] = (uint16_t)acc;
+    }
+    int64_t out = 0;
+    vs_ozaki_crt_reconstruct(plan, res, &out);
+    return out;
 }
 
 static volatile uint64_t g_sink = 0ULL;
@@ -356,6 +380,60 @@ int main(void) {
         printf("%-28s | %6.2f GB/s        | %6.2f GB/s        | %7.2fx\n",
                "8. SIMD Lookup UTF-8", gbps_vs, gbps_ref, dt_ref / dt_vs);
         free(buf);
+    }
+
+    /* 9. Ozaki-II INT8-as-FP64 8-Modulus CRT Dot Product (K=65,536, M > 2^54) */
+    {
+        size_t K = 65536u;
+        vs_ozaki_plan_t fp64;
+        vs_ozaki_plan_init_fp64(&fp64);
+        int8_t *a = (int8_t *)malloc(K);
+        int8_t *b = (int8_t *)malloc(K);
+        uint8_t *a_sl[8];
+        int8_t  *b_sl[8];
+        const uint8_t *ca_sl[8];
+        const int8_t  *cb_sl[8];
+        for (size_t i = 0u; i < K; ++i) {
+            a[i] = (int8_t)((int)(bench_rng(&rng) % 255u) - 127);
+            b[i] = (int8_t)((int)(bench_rng(&rng) % 255u) - 127);
+        }
+        for (size_t j = 0u; j < 8u; ++j) {
+            a_sl[j] = (uint8_t *)malloc(K);
+            b_sl[j] = (int8_t *)malloc(K);
+            vs_ozaki_reduce_mod_u8(&fp64, j, a, a_sl[j], K);
+            vs_ozaki_reduce_mod_s8(&fp64, j, b, b_sl[j], K);
+            ca_sl[j] = a_sl[j];
+            cb_sl[j] = b_sl[j];
+        }
+
+        int reps = 1500;
+        double t0 = now_sec();
+        int64_t acc = 0;
+        for (int r = 0; r < reps; ++r) {
+            *(volatile uint8_t *)&a_sl[0][0] = a_sl[0][0];
+            int64_t out = 0;
+            vs_ozaki_dot_slices_exact(&fp64, ca_sl, cb_sl, K, 127u, 127u, &out);
+            acc ^= out;
+        }
+        double dt_vs = now_sec() - t0;
+
+        int ref_reps = 20;
+        t0 = now_sec();
+        int64_t acc_ref = 0;
+        for (int r = 0; r < ref_reps; ++r) {
+            *(volatile int8_t *)&a[0] = a[0];
+            acc_ref ^= naive_ozaki_crt_scalar(&fp64, a, b, K);
+        }
+        double dt_ref = (now_sec() - t0) * ((double)reps / (double)ref_reps);
+        g_sink ^= (uint64_t)acc ^ (uint64_t)acc_ref;
+
+        /* Effective exact FP64-grade dot-product elements/sec (GOPS = 10^9 MACs/s) */
+        double gops_vs  = ((double)K * reps) / dt_vs / 1e9;
+        double gops_ref = ((double)K * reps) / dt_ref / 1e9;
+        printf("%-28s | %6.2f GOPS (FP64) | %6.3f GOPS       | %7.1fx\n",
+               "9. Ozaki-II 8-Mod CRT Dot", gops_vs, gops_ref, dt_ref / dt_vs);
+        for (size_t j = 0u; j < 8u; ++j) { free(a_sl[j]); free(b_sl[j]); }
+        free(a); free(b);
     }
 
     return 0;

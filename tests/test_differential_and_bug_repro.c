@@ -2,7 +2,7 @@
  * test_differential_and_bug_repro.c
  *
  * Comprehensive differential verification suite (100,000+ randomized & adversarial inputs)
- * + Dedicated 7-Paper Silent-Bug Reproduction Suite for veric-systems.
+ * + Dedicated 9-Bug / 8-Paper Silent-Bug Reproduction Suite for veric-systems v1.1.
  *
  * Build & run under ASan+UBSan:
  *   gcc -std=c99 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -123,11 +123,11 @@ static int ref_utf8_rfc3629(const uint8_t *s, size_t len) {
 }
 
 /* =========================================================================
- * PART 1: Dedicated 7-Paper Silent-Bug Reproduction Suite
+ * PART 1: Dedicated 9-Bug Silent-Bug Reproduction Suite (8 Papers)
  * ========================================================================= */
 
-static void test_7_paper_bug_reproductions(void) {
-    printf("=== [PART 1] 7-Paper Silent-Bug Reproduction Suite ===\n");
+static void test_9_bug_reproductions(void) {
+    printf("=== [PART 1] 9-Bug Silent-Bug Reproduction Suite (8 Papers) ===\n");
 
     /* ---------------------------------------------------------------------
      * Bug 1: QuadRank (arXiv:2602.04103, Appendix B)
@@ -266,6 +266,18 @@ static void test_7_paper_bug_reproductions(void) {
         /* Repaired ~((x | hi) - lo) & (~x) & hi sets ONLY bit 15 (lane 0)! */
         CHECK(fixed_mask == 0x0000000000008000ULL);
 
+        /* Also verify 8-byte universal BitVec 64 Mycroft counterexample x = 0x0100ULL
+         * (`VeriCSystems.mycroft_swar64_false_positive_counterexample`):
+         * lane 0 = 0x00, lane 1 = 0x01 != 0 -> classic Mycroft falsely sets bit 15! */
+        uint64_t x8 = 0x0100ULL;
+        uint64_t lo8 = 0x0101010101010101ULL;
+        uint64_t hi8 = 0x8080808080808080ULL;
+        uint64_t mycroft8 = (x8 - lo8) & (~x8) & hi8;
+        uint64_t exact8   = vs_cuckoo_swar_zero_mask_gen(x8, lo8, hi8);
+        CHECK((mycroft8 & (1ULL << 15)) != 0ULL); /* BUG: false positive on lane 1! */
+        CHECK((exact8   & (1ULL << 7))  != 0ULL); /* lane 0 == 0x00 -> true */
+        CHECK((exact8   & (1ULL << 15)) == 0ULL); /* lane 1 == 0x01 -> false */
+
         /* Also verify f2 never returns 0 for any fp in 1..8191 and W >= 2 */
         for (size_t W = 2u; W <= 20u; ++W) {
             for (uint16_t fp = 1u; fp <= 200u; ++fp) {
@@ -273,7 +285,7 @@ static void test_7_paper_bug_reproductions(void) {
                 CHECK(off >= 1u && off < W);
             }
         }
-        printf("  [PASS] Bug 5 (Cuckoo SWAR arXiv:2505.05847): reproduced cross-lane borrow false empty on lane 1; fixed exact.\n");
+        printf("  [PASS] Bug 5 (Cuckoo SWAR arXiv:2505.05847): reproduced 16b & 8b cross-lane borrow false empties; fixed exact.\n");
     }
 
     /* ---------------------------------------------------------------------
@@ -344,10 +356,66 @@ static void test_7_paper_bug_reproductions(void) {
         CHECK(vs_utf8_validate(invalid_hi, 4u) == 0);
         printf("  [PASS] Bug 8 (UTF-8 arXiv:2010.03090): reproduced Alg 1 emoji rejection & U+110000 acceptance; fixed & SIMD exact.\n");
     }
+
+    /* ---------------------------------------------------------------------
+     * Bug 9: Ozaki-II CRT Silent Wrap-Around at K = K_max + 1 = 60 (arXiv:2606.29129)
+     * --------------------------------------------------------------------- */
+    {
+        vs_ozaki_plan_t c3;
+        CHECK(vs_ozaki_plan_init_compact3(&c3) == VS_OZAKI_OK);
+        CHECK(c3.M == 1920875ULL);
+        uint64_t kmax = vs_ozaki_kmax(c3.M, 127u, 127u);
+        CHECK(kmax == 59ULL);
+
+        /* Worst-case constant vectors a_i = 127, b_i = 127 of length 60 */
+        int8_t a60[60], b60[60];
+        for (size_t i = 0u; i < 60u; ++i) { a60[i] = 127; b60[i] = 127; }
+
+        /* At K = K_max = 59: certified exact with 0 error! */
+        int64_t exact59 = 59LL * 127LL * 127LL; /* 951,611 */
+        int64_t rec59 = 0;
+        CHECK(vs_ozaki_dot_i8_exact(&c3, a60, b60, 59u, 127u, 127u, &rec59) == VS_OZAKI_OK);
+        CHECK(rec59 == exact59);
+
+        /* At K = K_max + 1 = 60: unguarded CRT silently wraps +967,740 -> -953,135 (err = M)! */
+        int64_t exact60 = 60LL * 127LL * 127LL; /* +967,740 */
+        int64_t wrapped60 = 0;
+        CHECK(vs_ozaki_dot_i8_crt_raw(&c3, a60, b60, 60u, &wrapped60) == VS_OZAKI_OK);
+        CHECK(wrapped60 == -953135LL);
+        CHECK(exact60 - wrapped60 == (int64_t)c3.M);
+
+        /* Certified API rejects K = 60 with VS_OZAKI_ERR_OVERFLOW instead of wrapping! */
+        int64_t guarded60 = 0;
+        CHECK(vs_ozaki_dot_i8_exact(&c3, a60, b60, 60u, 127u, 127u, &guarded60) == VS_OZAKI_ERR_OVERFLOW);
+
+        /* FP64-grade 8-modulus set (M = 31,029,302,227,895,125 > 2^54) at K = 100,000: 0 error! */
+        vs_ozaki_plan_t fp64;
+        CHECK(vs_ozaki_plan_init_fp64(&fp64) == VS_OZAKI_OK);
+        CHECK(fp64.M == 31029302227895125ULL);
+        CHECK(fp64.M > (1ULL << 54));
+        CHECK(vs_ozaki_kmax(fp64.M, 127u, 127u) == 961910292885ULL);
+
+        size_t K_big = 100000u;
+        int8_t *al = (int8_t *)malloc(K_big);
+        int8_t *bl = (int8_t *)malloc(K_big);
+        CHECK(al != NULL && bl != NULL);
+        int64_t ref_big = 0;
+        for (size_t i = 0u; i < K_big; ++i) {
+            al[i] = (int8_t)((int)(rng_next() % 255u) - 127);
+            bl[i] = (int8_t)((int)(rng_next() % 255u) - 127);
+            ref_big += (int64_t)al[i] * (int64_t)bl[i];
+        }
+        int64_t rec_big = 0;
+        CHECK(vs_ozaki_dot_i8_exact(&fp64, al, bl, K_big, 127u, 127u, &rec_big) == VS_OZAKI_OK);
+        CHECK(rec_big == ref_big);
+        free(al);
+        free(bl);
+        printf("  [PASS] Bug 9 (Ozaki-II CRT arXiv:2606.29129): reproduced silent wrap at K=60 (+967740 -> -953135); K<=59 & FP64 K=100k exact.\n");
+    }
 }
 
 /* =========================================================================
- * PART 2: 100,000+ Differential Fuzzing & Adversarial Tests Across All 8 Kernels
+ * PART 2: 100,000+ Differential Fuzzing & Adversarial Tests Across All 9 Kernels
  * ========================================================================= */
 
 static void test_quadrank_differential(void) {
@@ -735,8 +803,154 @@ static void test_utf8_differential(void) {
     printf("  [PASS] Kernel 8 (UTF-8 Lookup/AVX2 + Branchy): all 65,536 pairs + 10,000 multi-chunk fuzz strings exact.\n");
 }
 
+static void test_ozaki_crt_differential(void) {
+    /* 1. Plan validation & edge cases */
+    vs_ozaki_plan_t bad_plan;
+    const uint16_t non_coprime[2] = {125u, 100u};
+    const uint16_t too_small[2]   = {1u, 127u};
+    const uint16_t huge_mods[10]  = {127u, 125u, 121u, 119u, 113u, 109u, 107u, 103u, 101u, 97u};
+    CHECK(vs_ozaki_plan_init(NULL, VS_OZAKI_MODULI_COMPACT3, 3u) == VS_OZAKI_ERR_INVALID_ARG);
+    CHECK(vs_ozaki_plan_init(&bad_plan, VS_OZAKI_MODULI_COMPACT3, 0u) == VS_OZAKI_ERR_INVALID_ARG);
+    CHECK(vs_ozaki_plan_init(&bad_plan, too_small, 2u) == VS_OZAKI_ERR_INVALID_ARG);
+    CHECK(vs_ozaki_plan_init(&bad_plan, non_coprime, 2u) == VS_OZAKI_ERR_NOT_COPRIME);
+    CHECK(vs_ozaki_plan_init(&bad_plan, huge_mods, 10u) == VS_OZAKI_ERR_RANGE_EXCEEDED);
+    CHECK(vs_ozaki_kmax(0ULL, 127u, 127u) == 0ULL);
+    CHECK(vs_ozaki_kmax(1ULL, 127u, 127u) == 0ULL);
+    CHECK(vs_ozaki_kmax(1920875ULL, 0u, 127u) == UINT64_MAX);
+    CHECK(vs_ozaki_kmax(1920875ULL, 127u, 0u) == UINT64_MAX);
+
+    /* 2. Compact 3-modulus {127, 125, 121}: 2,000 randomized + worst-case trials at K <= 59 */
+    vs_ozaki_plan_t c3;
+    CHECK(vs_ozaki_plan_init_compact3(&c3) == VS_OZAKI_OK);
+    int8_t a_s[64], b_s[64];
+    for (int trial = 0; trial < 2000; ++trial) {
+        size_t k = (trial < 4) ? 59u : (size_t)(rng_next() % 60u);
+        int64_t ref = 0;
+        for (size_t i = 0u; i < k; ++i) {
+            if (trial == 0)      { a_s[i] =  127; b_s[i] =  127; }
+            else if (trial == 1) { a_s[i] = -127; b_s[i] =  127; }
+            else if (trial == 2) { a_s[i] = -127; b_s[i] = -127; }
+            else if (trial == 3) { a_s[i] = (i & 1u) ? 127 : -127; b_s[i] = 127; }
+            else {
+                a_s[i] = (int8_t)((int)(rng_next() % 255u) - 127);
+                b_s[i] = (int8_t)((int)(rng_next() % 255u) - 127);
+            }
+            ref += (int64_t)a_s[i] * (int64_t)b_s[i];
+        }
+        int64_t rec = 0;
+        CHECK(vs_ozaki_dot_i8_exact(&c3, a_s, b_s, k, 127u, 127u, &rec) == VS_OZAKI_OK);
+        CHECK(rec == ref);
+        double f64 = 0.0;
+        CHECK(vs_ozaki_dot_i8_as_f64(&c3, a_s, b_s, k, 127u, 127u, &f64) == VS_OZAKI_OK);
+        CHECK((int64_t)f64 == ref);
+    }
+
+    /* 3. FP64-grade 8-modulus {127..103}: boundary lengths + full int8 [-128, 127] + pre-reduced slices */
+    vs_ozaki_plan_t fp64;
+    CHECK(vs_ozaki_plan_init_fp64(&fp64) == VS_OZAKI_OK);
+    CHECK(vs_ozaki_kmax(fp64.M, 128u, 128u) == 946939154904ULL);
+    const size_t ks[] = {0u, 1u, 15u, 31u, 32u, 33u, 63u, 64u, 255u, 256u, 257u, 1024u, 16384u, 16385u, 50000u};
+    for (size_t idx = 0u; idx < sizeof(ks) / sizeof(ks[0]); ++idx) {
+        size_t k = ks[idx];
+        int8_t *a = (int8_t *)malloc(k > 0u ? k : 1u);
+        int8_t *b = (int8_t *)malloc(k > 0u ? k : 1u);
+        uint8_t *a_sl[8];
+        int8_t  *b_sl[8];
+        CHECK(a != NULL && b != NULL);
+        for (size_t j = 0u; j < 8u; ++j) {
+            a_sl[j] = (uint8_t *)malloc(k > 0u ? k : 1u);
+            b_sl[j] = (int8_t *)malloc(k > 0u ? k : 1u);
+            CHECK(a_sl[j] != NULL && b_sl[j] != NULL);
+        }
+
+        int64_t ref = 0;
+        for (size_t i = 0u; i < k; ++i) {
+            if (idx == 14u) {
+                /* Adversarial extreme saturation: -128 * -128 = +16384 per element! */
+                a[i] = -128;
+                b[i] = -128;
+            } else if (idx == 13u) {
+                a[i] = -128;
+                b[i] =  127;
+            } else {
+                a[i] = (int8_t)(rng_next() & 0xFFu);
+                b[i] = (int8_t)(rng_next() & 0xFFu);
+            }
+            ref += (int64_t)a[i] * (int64_t)b[i];
+        }
+        for (size_t j = 0u; j < 8u; ++j) {
+            vs_ozaki_reduce_mod_u8(&fp64, j, a, a_sl[j], k);
+            vs_ozaki_reduce_mod_s8(&fp64, j, b, b_sl[j], k);
+        }
+
+        int64_t rec_tiled = 0, rec_slices = 0;
+        CHECK(vs_ozaki_dot_i8_exact(&fp64, a, b, k, 128u, 128u, &rec_tiled) == VS_OZAKI_OK);
+        CHECK(rec_tiled == ref);
+        const uint8_t *ca_sl[8];
+        const int8_t  *cb_sl[8];
+        for (size_t j = 0u; j < 8u; ++j) { ca_sl[j] = a_sl[j]; cb_sl[j] = b_sl[j]; }
+        CHECK(vs_ozaki_dot_slices_exact(&fp64, ca_sl, cb_sl, k, 128u, 128u, &rec_slices) == VS_OZAKI_OK);
+        CHECK(rec_slices == ref);
+
+        /* Cross-check Garner CRT vs __int128 Lagrange CRT & raw stateless API */
+        uint16_t res[8];
+        for (size_t j = 0u; j < 8u; ++j) {
+            res[j] = vs_ozaki_dot_mod_slice(a_sl[j], b_sl[j], k, fp64.moduli[j]);
+        }
+        int64_t rec_raw = 0;
+        CHECK(vs_ozaki_crt_reconstruct_raw(VS_OZAKI_MODULI_FP64_8, res, 8u, &rec_raw) == VS_OZAKI_OK);
+        CHECK(rec_raw == ref);
+#if defined(__SIZEOF_INT128__)
+        int64_t rec_i128 = 0;
+        CHECK(vs_ozaki_crt_reconstruct_i128_ref(&fp64, res, &rec_i128) == VS_OZAKI_OK);
+        CHECK(rec_i128 == ref);
+#endif
+        for (size_t j = 0u; j < 8u; ++j) { free(a_sl[j]); free(b_sl[j]); }
+        free(a); free(b);
+    }
+
+    /* 4. Custom moduli > 127 ({251, 247, 245}, M = 15,189,265, K_max(128,128) = 463) */
+    const uint16_t big_mods[3] = {251u, 247u, 245u};
+    vs_ozaki_plan_t big_plan;
+    CHECK(vs_ozaki_plan_init(&big_plan, big_mods, 3u) == VS_OZAKI_OK);
+    CHECK(big_plan.M == 15189265ULL);
+    CHECK(big_plan.all_le_127 == 0);
+    CHECK(vs_ozaki_kmax(big_plan.M, 128u, 128u) == 463ULL);
+    int8_t am[463], bm[463];
+    for (int trial = 0; trial < 200; ++trial) {
+        size_t k = (trial == 0) ? 463u : (size_t)(rng_next() % 464u);
+        int64_t ref = 0;
+        for (size_t i = 0u; i < k; ++i) {
+            am[i] = (trial == 0) ? -128 : (int8_t)(rng_next() & 0xFFu);
+            bm[i] = (trial == 0) ? -128 : (int8_t)(rng_next() & 0xFFu);
+            ref += (int64_t)am[i] * (int64_t)bm[i];
+        }
+        int64_t rec = 0;
+        CHECK(vs_ozaki_dot_i8_exact(&big_plan, am, bm, k, 128u, 128u, &rec) == VS_OZAKI_OK);
+        CHECK(rec == ref);
+    }
+
+    /* 5. Exhaustive 65,536 byte-pair audit for universal 8-byte SWAR zero-byte mask */
+    const uint64_t lo8 = 0x0101010101010101ULL;
+    const uint64_t hi8 = 0x8080808080808080ULL;
+    size_t mycroft_fp = 0u;
+    for (uint32_t b1 = 0u; b1 < 256u; ++b1) {
+        for (uint32_t b0 = 0u; b0 < 256u; ++b0) {
+            uint64_t x = (uint64_t)b0 | ((uint64_t)b1 << 8) | 0x0202020202020000ULL;
+            uint64_t gt = (b0 == 0u ? 0x0080ULL : 0ULL) | (b1 == 0u ? 0x8000ULL : 0ULL);
+            uint64_t exact = vs_cuckoo_swar_zero_mask_gen(x, lo8, hi8);
+            uint64_t mycroft = (x - lo8) & (~x) & hi8;
+            CHECK(exact == gt);
+            if (mycroft != gt) mycroft_fp++;
+        }
+    }
+    CHECK(mycroft_fp == 1u); /* Exactly 0x0100 triggers false positive on 2-byte pairs! */
+
+    printf("  [PASS] Kernel 9 (Ozaki-II INT8-as-FP64 CRT + Universal 8B SWAR): 2,200+ CRT trials (K<=100k) & 65,536 SWAR pairs exact.\n");
+}
+
 int main(void) {
-    printf("veric-systems Differential Verification & Bug-Repro Harness\n");
+    printf("veric-systems Differential Verification & Bug-Repro Harness (v1.1)\n");
 #if defined(__AVX2__)
     printf("ISA mode: AVX2=ON");
 #else
@@ -748,9 +962,9 @@ int main(void) {
     printf(", BMI2=OFF\n");
 #endif
 
-    test_7_paper_bug_reproductions();
+    test_9_bug_reproductions();
 
-    printf("\n=== [PART 2] Differential Verification Across All 8 Kernels ===\n");
+    printf("\n=== [PART 2] Differential Verification Across All 9 Kernels ===\n");
     test_quadrank_differential();
     test_radix_sort_differential();
     test_ptrhash_differential();
@@ -759,6 +973,7 @@ int main(void) {
     test_sfvint_differential();
     test_popcount_differential();
     test_utf8_differential();
+    test_ozaki_crt_differential();
 
     printf("\nALL TESTS PASSED! Total verified assertions: %zu\n", g_checks);
     return 0;

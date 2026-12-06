@@ -1,9 +1,9 @@
 /-
   VeriCSystemsCore.lean — Zero-Dependency Lean 4.36 Core Invariant & Bugfix Proofs
-  for `veric-systems` (C99+SIMD implementations of 8 SOTA systems papers).
+  for `veric-systems` v1.1 (C99+SIMD implementations of 9 SOTA systems papers).
 
   Verifies unconditionally under standard Lean axioms (zero `sorry`, zero `admit`,
-  zero `native_decide`, zero custom axioms, zero Mathlib dependency):
+  zero `native_decide`, zero `bv_decide`, zero custom axioms, zero Mathlib dependency):
     1. Windowed Cuckoo SWAR borrow-free empty-lane identity & paper borrow counterexample
        (arXiv:2505.05847 §4.3)
     2. Lauradoux12 final 32-bit mask repair & unmasked counterexample
@@ -18,6 +18,10 @@
        vs. literal `2^(q*r)` counterexample (arXiv:2607.05302 §4.2)
     7. SFVInt 8-byte continuation mask `mval = 63` (7+1) vs `mval = 95` (6+2) &
        portable 6-byte SWAR MSB gather bit-equivalence (arXiv:2403.06898 §3.2)
+    8. Universal `BitVec 64` zero-borrow SWAR lane-zero detection across arbitrary
+       `n`-byte words (zero `bv_decide` / `native_decide`) & Mycroft counterexample
+    9. Ozaki Scheme II exact centered multi-modulus CRT uniqueness & sharp `K_max`
+       overflow-free INT8-as-FP64 dot-product certificate (arXiv:2606.29129)
 
   Attribution: Original algorithms by the respective paper authors; formal errata
   inspired by Google DeepMind `formal-papers`. All proofs below are self-contained.
@@ -314,5 +318,512 @@ theorem swarMsb6_all_patterns_exact :
 theorem sfvint_mval63_vs_mval95_witness :
     (0b00111111 : Nat) = 63 ∧ (0b01011111 : Nat) = 95 := by
   decide
+
+/-! ### 8. Universal `BitVec 64` Zero-Borrow SWAR Lane-Zero Detection (No `bv_decide`) -/
+
+/-- Low-bit lane mask `0x01...01` for `n` byte lanes. -/
+def maskLo : Nat → Nat
+  | 0 => 0
+  | n + 1 => 1 + 256 * maskLo n
+
+/-- High-bit lane mask `0x80...80` for `n` byte lanes. -/
+def maskHi : Nat → Nat
+  | 0 => 0
+  | n + 1 => 128 + 256 * maskHi n
+
+/-- Extract byte lane `k` (0-indexed from LSB) from a natural number `x`. -/
+def byteOf (x k : Nat) : Nat := (x / 2 ^ (8 * k)) % 256
+
+theorem testBit_eq_mod2 (n i : Nat) : Nat.testBit n i = ((n / 2 ^ i) % 2 == 1) := by
+  simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two]
+  cases h : (n / 2 ^ i) % 2 with
+  | zero => rfl
+  | succ k =>
+    have hlt : (n / 2 ^ i) % 2 < 2 := Nat.mod_lt _ (by omega)
+    have hk : k = 0 := by omega
+    subst hk
+    rfl
+
+theorem testBit_add_mul_256_lt (b U i : Nat) (hi : i < 8) :
+    Nat.testBit (b + 256 * U) i = Nat.testBit b i := by
+  rw [testBit_eq_mod2, testBit_eq_mod2]
+  have hdiv : 2 ^ (i + 1) ∣ 2 ^ 8 := Nat.pow_dvd_pow 2 (by omega)
+  rcases hdiv with ⟨r, hr⟩
+  have hpos : 0 < 2 ^ i := Nat.pow_pos (by omega)
+  have h256 : 256 = 2 ^ i * (2 * r) := by
+    have h1 : 2 ^ (i + 1) = 2 ^ i * 2 := by rw [Nat.pow_succ]
+    have h2 : (2 : Nat) ^ 8 = 256 := rfl
+    grind
+  have hsplit : b + 256 * U = b + 2 ^ i * (2 * (r * U)) := by
+    rw [h256]; grind
+  rw [hsplit, Nat.add_mul_div_left _ _ hpos]
+  have hmod : (b / 2 ^ i + 2 * (r * U)) % 2 = (b / 2 ^ i) % 2 := by omega
+  rw [hmod]
+
+theorem testBit_add_mul_256_ge (b U i : Nat) (hb : b < 256) (hi : 8 ≤ i) :
+    Nat.testBit (b + 256 * U) i = Nat.testBit U (i - 8) := by
+  rw [testBit_eq_mod2, testBit_eq_mod2]
+  have hpow : 2 ^ i = 256 * 2 ^ (i - 8) := by
+    have h1 : i = 8 + (i - 8) := by omega
+    conv => lhs; rw [h1, Nat.pow_add]
+  rw [hpow, ← Nat.div_div_eq_div_mul]
+  have hdiv : (b + 256 * U) / 256 = U := by omega
+  rw [hdiv]
+
+/-- Bitwise OR splits cleanly across the byte boundary `b + 256 * U`. -/
+theorem lor_byte_split (b c U V : Nat) (hb : b < 256) (hc : c < 256) :
+    (b + 256 * U) ||| (c + 256 * V) = (b ||| c) + 256 * (U ||| V) := by
+  have hbc : b ||| c < 256 := Nat.or_lt_two_pow (n := 8) hb hc
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_or]
+  by_cases hi : i < 8
+  · rw [testBit_add_mul_256_lt b U i hi,
+        testBit_add_mul_256_lt c V i hi,
+        testBit_add_mul_256_lt (b ||| c) (U ||| V) i hi,
+        Nat.testBit_or]
+  · have hge : 8 ≤ i := by omega
+    rw [testBit_add_mul_256_ge b U i hb hge,
+        testBit_add_mul_256_ge c V i hc hge,
+        testBit_add_mul_256_ge (b ||| c) (U ||| V) i hbc hge,
+        Nat.testBit_or]
+
+/-- For every byte `b < 256`, setting bit 7 yields `128 ≤ b ||| 128 < 256`. -/
+theorem byte_lor_128_bounds (b : Nat) (hb : b < 256) :
+    128 ≤ (b ||| 128) ∧ (b ||| 128) < 256 := by
+  have hlt : b ||| 128 < 256 := Nat.or_lt_two_pow (n := 8) hb (by omega)
+  have hbit7 : Nat.testBit (b ||| 128) 7 = true := by
+    rw [Nat.testBit_or]
+    have h128 : Nat.testBit 128 7 = true := rfl
+    rw [h128]
+    simp
+  rw [testBit_eq_mod2] at hbit7
+  have hpow : (2 : Nat) ^ 7 = 128 := rfl
+  rw [hpow] at hbit7
+  have hmod1 : (b ||| 128) / 128 % 2 = 1 := by
+    cases h : (b ||| 128) / 128 % 2 with
+    | zero => rw [h] at hbit7; contradiction
+    | succ k =>
+      have : (b ||| 128) / 128 % 2 < 2 := Nat.mod_lt _ (by omega)
+      omega
+  omega
+
+/-- Exact value of `b ||| 128` for `b < 128`: equals `b + 128`. -/
+theorem byte_lor_128_eq_add {b : Nat} (hb : b < 128) : b ||| 128 = b + 128 := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_or]
+  by_cases hi : i < 7
+  · have hdiv : 2 ^ (i + 1) ∣ 2 ^ 7 := Nat.pow_dvd_pow 2 (by omega)
+    rcases hdiv with ⟨q, hq⟩
+    have hpos : 0 < 2 ^ i := Nat.pow_pos (by omega)
+    have h128_eq : 128 = 2 ^ i * (2 * q) := by
+      have h1 : 2 ^ (i + 1) = 2 ^ i * 2 := by rw [Nat.pow_succ]
+      have h2 : (2 : Nat) ^ 7 = 128 := rfl
+      grind
+    have h128 : Nat.testBit 128 i = false := by
+      rw [testBit_eq_mod2, h128_eq, Nat.mul_div_cancel_left _ hpos]
+      have hmod : (2 * q) % 2 = 0 := by omega
+      rw [hmod]; rfl
+    have hadd : Nat.testBit (b + 128) i = Nat.testBit b i := by
+      rw [testBit_eq_mod2, testBit_eq_mod2, h128_eq, Nat.add_mul_div_left _ _ hpos]
+      have hmod : (b / 2 ^ i + 2 * q) % 2 = (b / 2 ^ i) % 2 := by omega
+      rw [hmod]
+    rw [h128, hadd, Bool.or_false]
+  · by_cases heq : i = 7
+    · subst heq
+      have h128 : Nat.testBit 128 7 = true := rfl
+      have hadd : Nat.testBit (b + 128) 7 = true := by
+        rw [testBit_eq_mod2]
+        have hpow : (2 : Nat) ^ 7 = 128 := rfl
+        rw [hpow]
+        have hd : (b + 128) / 128 = 1 := by omega
+        rw [hd]; rfl
+      rw [h128, hadd, Bool.or_true]
+    · have hgt : 8 ≤ i := by omega
+      have hpow : 256 ≤ 2 ^ i := by
+        have : 256 = 2 ^ 8 := rfl
+        rw [this]
+        exact Nat.pow_le_pow_right (by omega) hgt
+      have hzb : Nat.testBit b i = false := by
+        rw [testBit_eq_mod2]
+        have : b / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+        rw [this]; rfl
+      have hz128 : Nat.testBit 128 i = false := by
+        rw [testBit_eq_mod2]
+        have : 128 / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+        rw [this]; rfl
+      have hzadd : Nat.testBit (b + 128) i = false := by
+        rw [testBit_eq_mod2]
+        have : (b + 128) / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+        rw [this]; rfl
+      rw [hzb, hz128, hzadd]; rfl
+
+/-- Single-byte zero-detection exactness for every byte `b < 256`. -/
+theorem single_byte_swar_exact (b : Nat) (hb : b < 256) :
+    ((!Nat.testBit ((b ||| 128) - 1) 7) && (!Nat.testBit b 7)) = decide (b = 0) := by
+  by_cases h0 : b = 0
+  · subst h0; rfl
+  · by_cases hlt : b < 128
+    · rw [byte_lor_128_eq_add hlt]
+      have hbit7 : Nat.testBit (b + 128 - 1) 7 = true := by
+        rw [testBit_eq_mod2]
+        have hpow : (2 : Nat) ^ 7 = 128 := rfl
+        rw [hpow]
+        have hd : (b + 128 - 1) / 128 = 1 := by omega
+        rw [hd]; rfl
+      rw [hbit7]
+      simp [h0]
+    · have hge : 128 ≤ b := by omega
+      have hbit7 : Nat.testBit b 7 = true := by
+        rw [testBit_eq_mod2]
+        have hpow : (2 : Nat) ^ 7 = 128 := rfl
+        rw [hpow]
+        have hd : b / 128 = 1 := by omega
+        rw [hd]; rfl
+      rw [hbit7]
+      simp [h0]
+
+/-- Non-underflow invariant: setting the lane high bits guarantees `maskLo n ≤ u ||| maskHi n`. -/
+theorem maskLo_le_lor_maskHi (n : Nat) : ∀ u : Nat, maskLo n ≤ u ||| maskHi n := by
+  induction n with
+  | zero =>
+    intro u; simp [maskLo]
+  | succ n ih =>
+    intro u
+    let b := u % 256
+    let U := u / 256
+    have hu : u = b + 256 * U := by omega
+    have hb : b < 256 := Nat.mod_lt u (by omega)
+    rw [hu]
+    simp only [maskLo, maskHi]
+    rw [lor_byte_split b 128 U (maskHi n) hb (by omega)]
+    have hbb := byte_lor_128_bounds b hb
+    have hih := ih U
+    omega
+
+/-- Zero cross-lane borrow theorem for arbitrary `n`-byte words:
+    `byteOf ((u ||| maskHi n) - maskLo n) k = (byteOf u k ||| 128) - 1`. -/
+theorem zero_borrow_lane_factoring (n : Nat) :
+    ∀ (u k : Nat), k < n →
+      byteOf ((u ||| maskHi n) - maskLo n) k = (byteOf u k ||| 128) - 1 := by
+  induction n with
+  | zero =>
+    intro u k hk; omega
+  | succ n ih =>
+    intro u k hk
+    let b := u % 256
+    let U := u / 256
+    have hu : u = b + 256 * U := by omega
+    have hb : b < 256 := Nat.mod_lt u (by omega)
+    have hbb := byte_lor_128_bounds b hb
+    have hU := maskLo_le_lor_maskHi n U
+    have hsplit : (u ||| maskHi (n + 1)) - maskLo (n + 1) =
+                  ((b ||| 128) - 1) + 256 * ((U ||| maskHi n) - maskLo n) := by
+      conv => lhs; rw [hu]
+      simp only [maskHi, maskLo]
+      rw [lor_byte_split b 128 U (maskHi n) hb (by omega)]
+      omega
+    rw [hsplit]
+    cases k with
+    | zero =>
+      simp only [byteOf, Nat.mul_zero, Nat.pow_zero, Nat.div_one]
+      have hlt : (b ||| 128) - 1 < 256 := by omega
+      have hmod : (((b ||| 128) - 1) + 256 * ((U ||| maskHi n) - maskLo n)) % 256 =
+                  (b ||| 128) - 1 := by omega
+      rw [hmod]
+    | succ k' =>
+      have hk' : k' < n := by omega
+      have hpow : 2 ^ (8 * (k' + 1)) = 256 * 2 ^ (8 * k') := by
+        have h1 : 8 * (k' + 1) = 8 + 8 * k' := by omega
+        rw [h1, Nat.pow_add]
+      have hlt : (b ||| 128) - 1 < 256 := by omega
+      have hdiv_lhs :
+          (((b ||| 128) - 1) + 256 * ((U ||| maskHi n) - maskLo n)) / 2 ^ (8 * (k' + 1)) =
+          ((U ||| maskHi n) - maskLo n) / 2 ^ (8 * k') := by
+        rw [hpow, ← Nat.div_div_eq_div_mul]
+        have h1 : (((b ||| 128) - 1) + 256 * ((U ||| maskHi n) - maskLo n)) / 256 =
+                  (U ||| maskHi n) - maskLo n := by omega
+        rw [h1]
+      have hdiv_u : u / 2 ^ (8 * (k' + 1)) = U / 2 ^ (8 * k') := by
+        rw [hpow, ← Nat.div_div_eq_div_mul]
+      simp only [byteOf]
+      rw [hdiv_lhs, hdiv_u]
+      exact ih U k' hk'
+
+/-- Bit `8 * k + 7` of `y` equals bit `7` of its `k`-th byte `byteOf y k`. -/
+theorem testBit_lane_msb (y k : Nat) :
+    Nat.testBit y (8 * k + 7) = Nat.testBit (byteOf y k) 7 := by
+  rw [testBit_eq_mod2, testBit_eq_mod2]
+  simp only [byteOf]
+  rw [Nat.pow_add, ← Nat.div_div_eq_div_mul]
+  have hpow7 : (2 : Nat) ^ 7 = 128 := rfl
+  rw [hpow7]
+  have hq : (y / 2 ^ (8 * k)) % 256 / 128 % 2 = (y / 2 ^ (8 * k)) / 128 % 2 := by omega
+  rw [hq]
+
+def swarLo8 : BitVec 64 := 0x0101010101010101#64
+def swarHi8 : BitVec 64 := 0x8080808080808080#64
+
+/-- Classic Mycroft 8-byte SWAR zero-byte detector (vulnerable to cross-lane borrow!). -/
+def mycroftSwar64 (x : BitVec 64) : BitVec 64 :=
+  (x - swarLo8) &&& (~~~x) &&& swarHi8
+
+/-- Repaired universal 64-bit zero-borrow SWAR zero-byte detector. -/
+def repairedSwar64 (x : BitVec 64) : BitVec 64 :=
+  ~~~((x ||| swarHi8) - swarLo8) &&& (~~~x) &&& swarHi8
+
+theorem swarLo8_toNat : swarLo8.toNat = maskLo 8 := rfl
+theorem swarHi8_toNat : swarHi8.toNat = maskHi 8 := rfl
+
+theorem swarHi8_getLsbD_lane_msb (k : Fin 8) :
+    swarHi8.getLsbD (8 * k.val + 7) = true := by
+  rcases k with ⟨k, hk⟩
+  dsimp only
+  match k with
+  | 0 => rfl
+  | 1 => rfl
+  | 2 => rfl
+  | 3 => rfl
+  | 4 => rfl
+  | 5 => rfl
+  | 6 => rfl
+  | 7 => rfl
+  | k + 8 => omega
+
+/-- Universal 64-bit zero-borrow SWAR correctness (without `bv_decide` or `native_decide`):
+    For EVERY `x : BitVec 64` and EVERY byte lane `k : Fin 8`, bit `8 * k + 7` of
+    `repairedSwar64 x` is `true` iff byte lane `k` of `x` is zero. -/
+theorem repairedSwar64_exact (x : BitVec 64) (k : Fin 8) :
+    (repairedSwar64 x).getLsbD (8 * k.val + 7) = decide (byteOf x.toNat k.val = 0) := by
+  have hlt64 : 8 * k.val + 7 < 64 := by omega
+  unfold repairedSwar64
+  rw [BitVec.getLsbD_and, BitVec.getLsbD_and,
+      BitVec.getLsbD_not, BitVec.getLsbD_not,
+      swarHi8_getLsbD_lane_msb k]
+  simp only [hlt64, decide_true, Bool.true_and, Bool.and_true]
+  have hge : swarLo8.toNat ≤ (x ||| swarHi8).toNat := by
+    rw [swarLo8_toNat, BitVec.toNat_or, swarHi8_toNat]
+    exact maskLo_le_lor_maskHi 8 x.toNat
+  have hsub_toNat : ((x ||| swarHi8) - swarLo8).toNat = (x.toNat ||| maskHi 8) - maskLo 8 := by
+    rw [BitVec.toNat_sub]
+    have hlt_pow : (x ||| swarHi8).toNat < 2 ^ 64 := (x ||| swarHi8).isLt
+    have hlo_lt : swarLo8.toNat < 2 ^ 64 := swarLo8.isLt
+    have hmod : (2 ^ 64 - swarLo8.toNat + (x ||| swarHi8).toNat) % 2 ^ 64 =
+                (x ||| swarHi8).toNat - swarLo8.toNat := by omega
+    rw [hmod, BitVec.toNat_or, swarHi8_toNat, swarLo8_toNat]
+  rw [← BitVec.testBit_toNat, ← BitVec.testBit_toNat, hsub_toNat]
+  rw [testBit_lane_msb ((x.toNat ||| maskHi 8) - maskLo 8) k.val,
+      testBit_lane_msb x.toNat k.val,
+      zero_borrow_lane_factoring 8 x.toNat k.val k.isLt]
+  exact single_byte_swar_exact (byteOf x.toNat k.val) (Nat.mod_lt _ (by omega))
+
+/-- Machine-checked counterexample against classic Mycroft SWAR on `x = 0x0100#64`:
+    lane 0 = `0x00`, lane 1 = `0x01 ≠ 0`, yet `mycroftSwar64` falsely sets bit 15! -/
+theorem mycroft_swar64_false_positive_counterexample :
+    let x : BitVec 64 := 0x0100#64
+    byteOf x.toNat 0 = 0 ∧
+    byteOf x.toNat 1 = 1 ∧
+    (mycroftSwar64 x).getLsbD 15 = true ∧
+    (repairedSwar64 x).getLsbD 7 = true ∧
+    (repairedSwar64 x).getLsbD 15 = false := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-! ### 9. Ozaki Scheme II Multi-Modulus Centered CRT & Sharp `K_max` (`arXiv:2606.29129`) -/
+
+/-- Sum of an `Int`-valued function over `Fin n`. -/
+def sumFin : (n : Nat) → (Fin n → Int) → Int
+  | 0, _ => 0
+  | n + 1, f => sumFin n (fun i => f i.castSucc) + f ⟨n, Nat.lt_succ_self n⟩
+
+/-- Dot product of two length-`K` integer vectors. -/
+def ozakiDot (K : Nat) (a b : Fin K → Int) : Int :=
+  sumFin K (fun i => a i * b i)
+
+/-- Product of a list of natural-number moduli. -/
+def prodList : List Nat → Nat
+  | [] => 1
+  | m :: ms => m * prodList ms
+
+/-- Predicate stating that all moduli in `ms` are positive and pairwise coprime. -/
+def PairwiseCoprimePos : List Nat → Prop
+  | [] => True
+  | m :: ms => 0 < m ∧ (∀ m' ∈ ms, Nat.Coprime m m') ∧ PairwiseCoprimePos ms
+
+theorem int_natAbs_sub_le (x y : Int) :
+    Int.natAbs (x - y) ≤ Int.natAbs x + Int.natAbs y := by
+  omega
+
+theorem int_natAbs_add_le (x y : Int) :
+    Int.natAbs (x + y) ≤ Int.natAbs x + Int.natAbs y := by
+  omega
+
+/-- Equal remainders modulo `m` imply `m` divides `|x - y|` in `Nat`. -/
+theorem nat_dvd_natAbs_sub_of_emod_eq {m : Nat} {x y : Int}
+    (h : x % (m : Int) = y % (m : Int)) :
+    m ∣ Int.natAbs (x - y) := by
+  have hx := Int.mul_ediv_add_emod x (m : Int)
+  have hy := Int.mul_ediv_add_emod y (m : Int)
+  have hsub : x - y = (m : Int) * (x / (m : Int) - y / (m : Int)) := by grind
+  refine ⟨Int.natAbs (x / (m : Int) - y / (m : Int)), ?_⟩
+  rw [hsub, Int.natAbs_mul]
+  rfl
+
+/-- Ozaki-II two-moduli centered CRT uniqueness. -/
+theorem ozaki_crt_uniqueness_two (m1 m2 : Nat) (hm1 : 0 < m1) (hm2 : 0 < m2)
+    (hcop : Nat.Coprime m1 m2) (x y : Int)
+    (h1 : x % (m1 : Int) = y % (m1 : Int))
+    (h2 : x % (m2 : Int) = y % (m2 : Int))
+    (hx : 2 * Int.natAbs x < m1 * m2)
+    (hy : 2 * Int.natAbs y < m1 * m2) :
+    x = y := by
+  have hMpos : 0 < m1 * m2 := Nat.mul_pos hm1 hm2
+  have hd1 : m1 ∣ Int.natAbs (x - y) := nat_dvd_natAbs_sub_of_emod_eq h1
+  have hd2 : m2 ∣ Int.natAbs (x - y) := nat_dvd_natAbs_sub_of_emod_eq h2
+  have hdmul : m1 * m2 ∣ Int.natAbs (x - y) :=
+    hcop.mul_dvd_of_dvd_of_dvd hd1 hd2
+  have htri : Int.natAbs (x - y) ≤ Int.natAbs x + Int.natAbs y := int_natAbs_sub_le x y
+  have hlt : Int.natAbs (x - y) < m1 * m2 := by omega
+  have hzero : Int.natAbs (x - y) = 0 := Nat.eq_zero_of_dvd_of_lt hdmul hlt
+  omega
+
+/-- Coprimality lifts from every element of a list to its product. -/
+theorem coprime_prodList {m : Nat} {ms : List Nat}
+    (h : ∀ m' ∈ ms, Nat.Coprime m m') :
+    Nat.Coprime m (prodList ms) := by
+  induction ms with
+  | nil =>
+    simp [prodList, Nat.Coprime]
+  | cons a rest ih =>
+    simp only [prodList]
+    have ha : Nat.Coprime m a := h a (List.mem_cons_self ..)
+    have hr : Nat.Coprime m (prodList rest) :=
+      ih (fun m' hm' => h m' (List.mem_cons_of_mem a hm'))
+    exact ha.mul_right hr
+
+/-- Divisibility by every pairwise-coprime modulus implies divisibility by their product. -/
+theorem prodList_dvd_of_forall_dvd {ms : List Nat} {d : Nat}
+    (hcop : PairwiseCoprimePos ms)
+    (hdvd : ∀ m ∈ ms, m ∣ d) :
+    prodList ms ∣ d := by
+  induction ms with
+  | nil =>
+    simp [prodList]
+  | cons m rest ih =>
+    rcases hcop with ⟨_, hmc, hrest⟩
+    simp only [prodList]
+    have hm_dvd : m ∣ d := hdvd m (List.mem_cons_self ..)
+    have hrest_dvd : prodList rest ∣ d :=
+      ih hrest (fun m' hm' => hdvd m' (List.mem_cons_of_mem m hm'))
+    exact (coprime_prodList hmc).mul_dvd_of_dvd_of_dvd hm_dvd hrest_dvd
+
+/-- Ozaki-II general multi-moduli centered CRT uniqueness for ANY pairwise-coprime list `ms`. -/
+theorem ozaki_multi_moduli_crt_uniqueness (ms : List Nat)
+    (hcop : PairwiseCoprimePos ms) (x y : Int)
+    (hmod : ∀ m ∈ ms, x % (m : Int) = y % (m : Int))
+    (hx : 2 * Int.natAbs x < prodList ms)
+    (hy : 2 * Int.natAbs y < prodList ms) :
+    x = y := by
+  have hdvd : prodList ms ∣ Int.natAbs (x - y) :=
+    prodList_dvd_of_forall_dvd hcop (fun m hm => nat_dvd_natAbs_sub_of_emod_eq (hmod m hm))
+  have htri : Int.natAbs (x - y) ≤ Int.natAbs x + Int.natAbs y := int_natAbs_sub_le x y
+  have hlt : Int.natAbs (x - y) < prodList ms := by omega
+  have hzero : Int.natAbs (x - y) = 0 := Nat.eq_zero_of_dvd_of_lt hdvd hlt
+  omega
+
+/-- Tight upper bound `|∑_{i<K} a_i b_i| ≤ K * A * B` for bounded INT8 vectors. -/
+theorem ozaki_dot_product_abs_bound (K : Nat) (a b : Fin K → Int) (A B : Nat)
+    (ha : ∀ i, Int.natAbs (a i) ≤ A) (hb : ∀ i, Int.natAbs (b i) ≤ B) :
+    Int.natAbs (ozakiDot K a b) ≤ K * A * B := by
+  induction K with
+  | zero =>
+    simp [ozakiDot, sumFin]
+  | succ k ih =>
+    unfold ozakiDot sumFin
+    dsimp only
+    have hprev : Int.natAbs (sumFin k (fun i => a i.castSucc * b i.castSucc)) ≤ k * A * B :=
+      ih (fun i => a i.castSucc) (fun i => b i.castSucc)
+        (fun i => ha i.castSucc) (fun i => hb i.castSucc)
+    have hlast_a := ha ⟨k, Nat.lt_succ_self k⟩
+    have hlast_b := hb ⟨k, Nat.lt_succ_self k⟩
+    have hmul_le : Int.natAbs (a ⟨k, Nat.lt_succ_self k⟩ * b ⟨k, Nat.lt_succ_self k⟩) ≤ A * B := by
+      rw [Int.natAbs_mul]
+      exact Nat.mul_le_mul hlast_a hlast_b
+    have htri := int_natAbs_add_le
+      (sumFin k (fun i => a i.castSucc * b i.castSucc))
+      (a ⟨k, Nat.lt_succ_self k⟩ * b ⟨k, Nat.lt_succ_self k⟩)
+    have hexpand : (k + 1) * A * B = k * A * B + A * B := by
+      rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
+    omega
+
+/-- Ozaki-II overflow-free exact dot-product recovery certificate:
+    Whenever `2 * K * A * B < prodList ms`, any centered integer `y` (`2 * |y| < M`)
+    agreeing with `ozakiDot K a b` modulo every `m ∈ ms` equals `ozakiDot K a b` bit-for-bit. -/
+theorem ozaki_exact_dot_product_certificate (ms : List Nat) (hcop : PairwiseCoprimePos ms)
+    (K : Nat) (a b : Fin K → Int) (A B : Nat)
+    (ha : ∀ i, Int.natAbs (a i) ≤ A) (hb : ∀ i, Int.natAbs (b i) ≤ B)
+    (hK : 2 * K * A * B < prodList ms)
+    (y : Int)
+    (hy_range : 2 * Int.natAbs y < prodList ms)
+    (hmod : ∀ m ∈ ms, y % (m : Int) = ozakiDot K a b % (m : Int)) :
+    2 * Int.natAbs (ozakiDot K a b) < prodList ms ∧ y = ozakiDot K a b := by
+  have hbd := ozaki_dot_product_abs_bound K a b A B ha hb
+  have hassoc : 2 * (K * A * B) = 2 * K * A * B := by grind
+  have hdot_range : 2 * Int.natAbs (ozakiDot K a b) < prodList ms := by omega
+  refine ⟨hdot_range, ?_⟩
+  exact ozaki_multi_moduli_crt_uniqueness ms hcop y (ozakiDot K a b) hmod hy_range hdot_range
+
+/-- Sharpness witness: constant vectors `a_i = A, b_i = B` achieve `|⟨a, b⟩| = K * A * B`. -/
+theorem ozaki_dot_product_bound_sharp (K A B : Nat) :
+    Int.natAbs (ozakiDot K (fun _ => (A : Int)) (fun _ => (B : Int))) = K * A * B := by
+  induction K with
+  | zero => simp [ozakiDot, sumFin]
+  | succ k ih =>
+    unfold ozakiDot sumFin
+    have hval : sumFin k (fun _ : Fin k => (A : Int) * (B : Int)) = ((k * A * B : Nat) : Int) := by
+      clear ih
+      induction k with
+      | zero => simp [sumFin]
+      | succ j ihj =>
+        simp only [sumFin, ihj]
+        have hexp : (j + 1) * A * B = j * A * B + A * B := by
+          rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
+        grind
+    rw [hval]
+    have hsum : ((k * A * B : Nat) : Int) + (A : Int) * (B : Int) = (((k + 1) * A * B : Nat) : Int) := by
+      have hexp : (k + 1) * A * B = k * A * B + A * B := by
+        rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
+      grind
+    rw [hsum]
+    rfl
+
+/-- Concrete witness for compact 3-modulus set `[127, 125, 121]`:
+    `M = 1,920,875`, `K_max = 59` is strictly safe (`2 * 59 * 127 * 127 < M`), while
+    `K = 60` overflows and wraps `+967,740` silently onto `-953,135` (mod every modulus!). -/
+theorem ozaki_compact3_kmax_witness :
+    let ms := [127, 125, 121]
+    prodList ms = 1920875 ∧
+    PairwiseCoprimePos ms ∧
+    2 * 59 * 127 * 127 < prodList ms ∧
+    prodList ms ≤ 2 * 60 * 127 * 127 ∧
+    (967740 : Int) % 127 = (-953135 : Int) % 127 ∧
+    (967740 : Int) % 125 = (-953135 : Int) % 125 ∧
+    (967740 : Int) % 121 = (-953135 : Int) % 121 ∧
+    2 * Int.natAbs (-953135 : Int) < prodList ms := by
+  dsimp only
+  refine ⟨rfl, ?_, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  simp [PairwiseCoprimePos, Nat.Coprime]
+
+/-- Concrete witness for FP64-grade 8-modulus set `[127, 125, 121, 119, 113, 109, 107, 103]`:
+    `M = 31,029,302,227,895,125 > 2^54`, pairwise coprime, and `K = 100,000` is overflow-free. -/
+theorem ozaki_fp64_8mod_range_witness :
+    let ms := [127, 125, 121, 119, 113, 109, 107, 103]
+    prodList ms = 31029302227895125 ∧
+    PairwiseCoprimePos ms ∧
+    2 ^ 54 < prodList ms ∧
+    2 * 100000 * 127 * 127 < prodList ms := by
+  dsimp only
+  refine ⟨rfl, ?_, by decide, by decide⟩
+  simp [PairwiseCoprimePos, Nat.Coprime]
 
 end VeriCSystems
