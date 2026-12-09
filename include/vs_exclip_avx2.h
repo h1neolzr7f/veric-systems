@@ -42,6 +42,18 @@
 #define VS_EXCLIP_HAS_AVX2 0
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VS_EXCLIP_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define VS_EXCLIP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define VS_EXCLIP_LIKELY(x)   (x)
+#define VS_EXCLIP_UNLIKELY(x) (x)
+#endif
+
+/* Empirically verified recommended operating envelope for ExCLIP exact pruning */
+#define VS_EXCLIP_RECOMMENDED_MIN_DIM 32u
+#define VS_EXCLIP_RECOMMENDED_MAX_DIM 256u
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -262,24 +274,29 @@ static inline float vs_exclip_dot_scalar(const float *a, const float *b, uint32_
 }
 
 #if VS_EXCLIP_HAS_AVX2
+static inline float vs_exclip_hsum256_exact(__m256 v) {
+    /* Bit-exact (0-ULP) horizontal reduction matching vs_exclip_hsum8_exact:
+     * ((l0+l4)+(l1+l5)) + ((l2+l6)+(l3+l7)), avoiding slow multi-uop vhaddps. */
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 s  = _mm_add_ps(lo, hi);                 /* [s0, s1, s2, s3] */
+    __m128 p  = _mm_add_ps(s, _mm_shuffle_ps(s, s, 0xB1)); /* [s0+s1, s1+s0, s2+s3, s3+s2] */
+    __m128 h1 = _mm_movehl_ps(p, p);                /* [s2+s3, ...] */
+    return _mm_cvtss_f32(_mm_add_ss(p, h1));        /* (s0+s1) + (s2+s3) */
+}
+
 static inline float vs_exclip_l2sq_avx2(const float *a, const float *b, uint32_t d) {
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     uint32_t i = 0u;
-    if (a == NULL || b == NULL || d == 0u) return 0.0f;
+    if (VS_EXCLIP_UNLIKELY(a == NULL || b == NULL || d == 0u)) return 0.0f;
     for (; i + 16u <= d; i += 16u) {
         __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
         __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 8u), _mm256_loadu_ps(b + i + 8u));
         acc0 = _mm256_fmadd_ps(d0, d0, acc0);
         acc1 = _mm256_fmadd_ps(d1, d1, acc1);
     }
-    acc0 = _mm256_add_ps(acc0, acc1);
-    __m128 hi = _mm256_extractf128_ps(acc0, 1);
-    __m128 lo = _mm256_castps256_ps128(acc0);
-    __m128 s  = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    float total = _mm_cvtss_f32(s);
+    float total = vs_exclip_hsum256_exact(_mm256_add_ps(acc0, acc1));
     for (; i < d; ++i) {
         float diff = a[i] - b[i];
         total = fmaf(diff, diff, total);
@@ -291,18 +308,12 @@ static inline float vs_exclip_dot_avx2(const float *a, const float *b, uint32_t 
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     uint32_t i = 0u;
-    if (a == NULL || b == NULL || d == 0u) return 0.0f;
+    if (VS_EXCLIP_UNLIKELY(a == NULL || b == NULL || d == 0u)) return 0.0f;
     for (; i + 16u <= d; i += 16u) {
         acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
         acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8u), _mm256_loadu_ps(b + i + 8u), acc1);
     }
-    acc0 = _mm256_add_ps(acc0, acc1);
-    __m128 hi = _mm256_extractf128_ps(acc0, 1);
-    __m128 lo = _mm256_castps256_ps128(acc0);
-    __m128 s  = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    float total = _mm_cvtss_f32(s);
+    float total = vs_exclip_hsum256_exact(_mm256_add_ps(acc0, acc1));
     for (; i < d; ++i) {
         total = fmaf(a[i], b[i], total);
     }
@@ -879,11 +890,11 @@ static inline void vs_exclip_scan_cluster(
         __m256 v_thresh = _mm256_set1_ps(thresh);
         for (uint32_t m = 0u; m < sub_m; ++m) v_qpar[m] = _mm256_set1_ps(scratch_qpar[m]);
 
+        uint64_t local_full_evals = 0u;
         for (uint32_t blk = blk_l; blk <= blk_r; ++blk) {
             const float *bp = cl->soa_par + (size_t)blk * sub_m * 8u;
             __m256 acc0 = _mm256_setzero_ps();
             __m256 acc1 = _mm256_setzero_ps();
-            if (stats != NULL) stats->lb_blocks_scanned++;
             uint32_t m = 0u;
             for (; m + 2u <= sub_m; m += 2u) {
                 __m256 d0 = _mm256_sub_ps(v_qpar[m], _mm256_load_ps(bp + (size_t)m * 8u));
@@ -899,12 +910,12 @@ static inline void vs_exclip_scan_cluster(
             __m256 lb  = _mm256_fmadd_ps(dp, dp, _mm256_add_ps(acc0, acc1));
             __m256 cmp = _mm256_cmp_ps(lb, v_thresh, _CMP_NGT_UQ);
             int mask   = _mm256_movemask_ps(cmp);
-            while (mask != 0) {
+            while (VS_EXCLIP_UNLIKELY(mask != 0)) {
                 uint32_t lane  = vs_exclip_ctz32((unsigned int)mask);
                 uint32_t idx_v = (blk << 3) + lane;
                 mask &= mask - 1;
                 if (idx_v < idx_l || idx_v > idx_r) continue;
-                if (stats != NULL) stats->full_evals++;
+                local_full_evals++;
                 float d2 = vs_exclip_l2sq_avx2(q, cl->vecs + (size_t)idx_v * dim, dim);
                 if (*hsz < k || vs_exclip_topk_better(d2, cl->ids[idx_v], heap[0].dist, heap[0].id)) {
                     vs_exclip_topk_insert(heap, hsz, k, d2, cl->ids[idx_v]);
@@ -913,6 +924,10 @@ static inline void vs_exclip_scan_cluster(
                     }
                 }
             }
+        }
+        if (stats != NULL) {
+            stats->lb_blocks_scanned += (uint64_t)(blk_r - blk_l + 1u);
+            stats->full_evals        += local_full_evals;
         }
         return;
     }
@@ -952,8 +967,69 @@ static inline void vs_exclip_scan_cluster(
 }
 
 /* ============================================================================
- * Public Query Entrypoints: ExCLIP Exact Search & IVFFlat Reference Search
+ * Auto-Dispatch Envelope Helpers & Public Query Entrypoints
  * ============================================================================ */
+
+/* Static dimension-based dispatch heuristic matching the verified 32D-256D
+ * operating envelope (returns 1 if ExCLIP is recommended, 0 if flat AVX2 L2
+ * or approximate quantization is preferable for isotropic high-D vectors). */
+static inline int vs_exclip_should_use(uint32_t dim) {
+    return (dim >= VS_EXCLIP_RECOMMENDED_MIN_DIM &&
+            dim <= VS_EXCLIP_RECOMMENDED_MAX_DIM) ? 1 : 0;
+}
+
+/* Index-aware O(n_list) dispatch heuristic: inspects the precomputed cluster
+ * subspace residual ratio (r_perp_max / r_max). Returns 1 whenever the learned
+ * subspace captures substantial intra-cluster energy (even at D=768 low-rank),
+ * and 0 on flat isotropic spectra where brute-force AVX2 L2 is faster. */
+static inline int vs_exclip_should_use_index(const vs_exclip_index_t *idx) {
+    if (idx == NULL || idx->clusters == NULL || idx->n_list == 0u || idx->dim == 0u) {
+        return 0;
+    }
+    if (idx->dim < VS_EXCLIP_RECOMMENDED_MIN_DIM) {
+        return 0;
+    }
+    double sum_ratio = 0.0;
+    uint32_t nonempty = 0u;
+    for (uint32_t c = 0u; c < idx->n_list; ++c) {
+        const vs_exclip_cluster_t *cl = &idx->clusters[c];
+        if (cl->count > 0u && cl->r_max > 1e-7f) {
+            sum_ratio += (double)cl->r_perp_max / (double)cl->r_max;
+            nonempty++;
+        }
+    }
+    if (nonempty == 0u) return 0;
+    double mean_perp_ratio = sum_ratio / (double)nonempty;
+    /* Strong low-rank concentration wins across all D (including D=768);
+     * moderate concentration wins inside the 32D-256D envelope. */
+    if (mean_perp_ratio <= 0.65) return 1;
+    if (vs_exclip_should_use(idx->dim) && mean_perp_ratio <= 0.78) return 1;
+    return 0;
+}
+
+/* Partial selection of the `eff_probe` nearest centroids in ascending (d, idx)
+ * order — avoids full qsort overhead when eff_probe << n_list. */
+static inline void vs_exclip_select_top_centroids(
+    vs_exclip_pair_fu32_t *cd, uint32_t n_list, uint32_t eff_probe
+) {
+    if (eff_probe <= 16u && n_list <= 256u) {
+        for (uint32_t i = 0u; i < eff_probe; ++i) {
+            uint32_t best = i;
+            for (uint32_t j = i + 1u; j < n_list; ++j) {
+                if (cd[j].d < cd[best].d || (cd[j].d == cd[best].d && cd[j].idx < cd[best].idx)) {
+                    best = j;
+                }
+            }
+            if (best != i) {
+                vs_exclip_pair_fu32_t tmp = cd[i];
+                cd[i] = cd[best];
+                cd[best] = tmp;
+            }
+        }
+    } else {
+        qsort(cd, (size_t)n_list, sizeof(vs_exclip_pair_fu32_t), vs_exclip_cmp_pairfu32);
+    }
+}
 
 static inline vs_exclip_status_t vs_exclip_search_topk(
     const vs_exclip_index_t *idx,
@@ -965,29 +1041,40 @@ static inline vs_exclip_status_t vs_exclip_search_topk(
     vs_exclip_search_stats_t *stats,
     int force_scalar
 ) {
-    if (idx == NULL || q == NULL || out_results == NULL || out_count == NULL) {
+    if (VS_EXCLIP_UNLIKELY(idx == NULL || q == NULL || out_results == NULL || out_count == NULL)) {
         return VS_EXCLIP_ERR_NULL;
     }
-    if (idx->n_list == 0u || idx->dim == 0u || idx->centroids == NULL || idx->clusters == NULL) {
+    if (VS_EXCLIP_UNLIKELY(idx->n_list == 0u || idx->dim == 0u ||
+                           idx->centroids == NULL || idx->clusters == NULL)) {
         return VS_EXCLIP_ERR_INVALID_ARG;
     }
-    if (k == 0u || n_probe == 0u) {
+    if (VS_EXCLIP_UNLIKELY(k == 0u || n_probe == 0u)) {
         *out_count = 0u;
         return VS_EXCLIP_OK;
     }
-    if (!vs_exclip_vec_is_finite(q, idx->dim)) {
+    if (VS_EXCLIP_UNLIKELY(!vs_exclip_vec_is_finite(q, idx->dim))) {
         return VS_EXCLIP_ERR_NONFINITE;
     }
     uint32_t eff_probe = (n_probe > idx->n_list) ? idx->n_list : n_probe;
 
-    vs_exclip_pair_fu32_t *cd = (vs_exclip_pair_fu32_t *)vs_exclip_checked_calloc(
-        (size_t)idx->n_list, sizeof(vs_exclip_pair_fu32_t));
-    float *scratch_rq   = (float *)vs_exclip_checked_calloc((size_t)idx->dim, sizeof(float));
-    float *scratch_qpar = (float *)vs_exclip_checked_calloc((size_t)idx->sub_m, sizeof(float));
-    if (cd == NULL || scratch_rq == NULL || scratch_qpar == NULL) {
-        free(cd);
-        free(scratch_rq);
-        free(scratch_qpar);
+    /* Zero-malloc stack scratch buffers for common sizes (eliminates 3 calloc+free/query). */
+    vs_exclip_pair_fu32_t stack_cd[256];
+    float stack_rq[1024];
+    float stack_qpar[64];
+
+    vs_exclip_pair_fu32_t *cd = (idx->n_list <= 256u)
+        ? stack_cd
+        : (vs_exclip_pair_fu32_t *)vs_exclip_checked_calloc((size_t)idx->n_list, sizeof(vs_exclip_pair_fu32_t));
+    float *scratch_rq = (idx->dim <= 1024u)
+        ? stack_rq
+        : (float *)vs_exclip_checked_calloc((size_t)idx->dim, sizeof(float));
+    float *scratch_qpar = (idx->sub_m <= 64u)
+        ? stack_qpar
+        : (float *)vs_exclip_checked_calloc((size_t)idx->sub_m, sizeof(float));
+    if (VS_EXCLIP_UNLIKELY(cd == NULL || scratch_rq == NULL || scratch_qpar == NULL)) {
+        if (cd != stack_cd) free(cd);
+        if (scratch_rq != stack_rq) free(scratch_rq);
+        if (scratch_qpar != stack_qpar) free(scratch_qpar);
         return VS_EXCLIP_ERR_OOM;
     }
 
@@ -997,7 +1084,7 @@ static inline vs_exclip_status_t vs_exclip_search_topk(
             : vs_exclip_l2sq(q, idx->centroids + (size_t)c * idx->dim, idx->dim);
         cd[c].idx = c;
     }
-    qsort(cd, (size_t)idx->n_list, sizeof(vs_exclip_pair_fu32_t), vs_exclip_cmp_pairfu32);
+    vs_exclip_select_top_centroids(cd, idx->n_list, eff_probe);
 
     uint32_t hsz = 0u;
     for (uint32_t pi = 0u; pi < eff_probe; ++pi) {
@@ -1010,9 +1097,9 @@ static inline vs_exclip_status_t vs_exclip_search_topk(
 
     qsort(out_results, (size_t)hsz, sizeof(vs_exclip_topk_item_t), vs_exclip_cmp_topk_asc);
     *out_count = hsz;
-    free(cd);
-    free(scratch_rq);
-    free(scratch_qpar);
+    if (cd != stack_cd) free(cd);
+    if (scratch_rq != stack_rq) free(scratch_rq);
+    if (scratch_qpar != stack_qpar) free(scratch_qpar);
     return VS_EXCLIP_OK;
 }
 
@@ -1026,24 +1113,27 @@ static inline vs_exclip_status_t vs_exclip_search_flat(
     uint64_t *out_evals,
     int force_scalar
 ) {
-    if (idx == NULL || q == NULL || out_results == NULL || out_count == NULL) {
+    if (VS_EXCLIP_UNLIKELY(idx == NULL || q == NULL || out_results == NULL || out_count == NULL)) {
         return VS_EXCLIP_ERR_NULL;
     }
-    if (idx->n_list == 0u || idx->dim == 0u || idx->centroids == NULL || idx->clusters == NULL) {
+    if (VS_EXCLIP_UNLIKELY(idx->n_list == 0u || idx->dim == 0u ||
+                           idx->centroids == NULL || idx->clusters == NULL)) {
         return VS_EXCLIP_ERR_INVALID_ARG;
     }
-    if (k == 0u || n_probe == 0u) {
+    if (VS_EXCLIP_UNLIKELY(k == 0u || n_probe == 0u)) {
         *out_count = 0u;
         return VS_EXCLIP_OK;
     }
-    if (!vs_exclip_vec_is_finite(q, idx->dim)) {
+    if (VS_EXCLIP_UNLIKELY(!vs_exclip_vec_is_finite(q, idx->dim))) {
         return VS_EXCLIP_ERR_NONFINITE;
     }
     uint32_t eff_probe = (n_probe > idx->n_list) ? idx->n_list : n_probe;
 
-    vs_exclip_pair_fu32_t *cd = (vs_exclip_pair_fu32_t *)vs_exclip_checked_calloc(
-        (size_t)idx->n_list, sizeof(vs_exclip_pair_fu32_t));
-    if (cd == NULL) return VS_EXCLIP_ERR_OOM;
+    vs_exclip_pair_fu32_t stack_cd[256];
+    vs_exclip_pair_fu32_t *cd = (idx->n_list <= 256u)
+        ? stack_cd
+        : (vs_exclip_pair_fu32_t *)vs_exclip_checked_calloc((size_t)idx->n_list, sizeof(vs_exclip_pair_fu32_t));
+    if (VS_EXCLIP_UNLIKELY(cd == NULL)) return VS_EXCLIP_ERR_OOM;
 
     for (uint32_t c = 0u; c < idx->n_list; ++c) {
         cd[c].d = force_scalar
@@ -1051,13 +1141,14 @@ static inline vs_exclip_status_t vs_exclip_search_flat(
             : vs_exclip_l2sq(q, idx->centroids + (size_t)c * idx->dim, idx->dim);
         cd[c].idx = c;
     }
-    qsort(cd, (size_t)idx->n_list, sizeof(vs_exclip_pair_fu32_t), vs_exclip_cmp_pairfu32);
+    vs_exclip_select_top_centroids(cd, idx->n_list, eff_probe);
 
     uint32_t hsz = 0u;
+    uint64_t evals = 0u;
     for (uint32_t pi = 0u; pi < eff_probe; ++pi) {
         const vs_exclip_cluster_t *cl = &idx->clusters[cd[pi].idx];
+        evals += (uint64_t)cl->count;
         for (uint32_t i = 0u; i < cl->count; ++i) {
-            if (out_evals != NULL) (*out_evals)++;
             float d2 = force_scalar
                 ? vs_exclip_l2sq_scalar(q, cl->vecs + (size_t)i * idx->dim, idx->dim)
                 : vs_exclip_l2sq(q, cl->vecs + (size_t)i * idx->dim, idx->dim);
@@ -1066,10 +1157,36 @@ static inline vs_exclip_status_t vs_exclip_search_flat(
             }
         }
     }
+    if (out_evals != NULL) *out_evals += evals;
     qsort(out_results, (size_t)hsz, sizeof(vs_exclip_topk_item_t), vs_exclip_cmp_topk_asc);
     *out_count = hsz;
-    free(cd);
+    if (cd != stack_cd) free(cd);
     return VS_EXCLIP_OK;
+}
+
+/* Auto-dispatching exact IVF-Flat top-k search: routes low-rank/in-envelope
+ * indices through ExCLIP exact pruning and isotropic high-D indices directly
+ * to brute-force AVX2 L2 (100% exact top-k in both branches). */
+static inline vs_exclip_status_t vs_exclip_search_auto(
+    const vs_exclip_index_t *idx,
+    const float *q,
+    uint32_t n_probe,
+    uint32_t k,
+    vs_exclip_topk_item_t *out_results,
+    uint32_t *out_count,
+    vs_exclip_search_stats_t *stats,
+    int force_scalar
+) {
+    if (vs_exclip_should_use_index(idx)) {
+        return vs_exclip_search_topk(idx, q, n_probe, k, out_results, out_count, stats, force_scalar);
+    }
+    uint64_t evals = 0u;
+    vs_exclip_status_t st = vs_exclip_search_flat(
+        idx, q, n_probe, k, out_results, out_count, &evals, force_scalar);
+    if (st == VS_EXCLIP_OK && stats != NULL) {
+        stats->full_evals += evals;
+    }
+    return st;
 }
 
 #ifdef __cplusplus

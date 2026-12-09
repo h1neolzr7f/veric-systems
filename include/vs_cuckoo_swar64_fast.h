@@ -44,6 +44,16 @@ extern "C" {
 #define VS_CK64_SWAR_HI            0x8000800080008000ULL
 #define VS_CK64_SWAR_LO            0x0001000100010001ULL
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VS_CK64_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define VS_CK64_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define VS_CK64_NOINLINE    __attribute__((noinline))
+#else
+#define VS_CK64_LIKELY(x)   (x)
+#define VS_CK64_UNLIKELY(x) (x)
+#define VS_CK64_NOINLINE
+#endif
+
 static inline uint64_t vs_ck64_splitmix64(uint64_t *state) {
     uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -82,15 +92,31 @@ static inline uint64_t vs_ck64_zero_mask16(uint64_t x) {
     return (~(((x | VS_CK64_SWAR_HI) - VS_CK64_SWAR_LO) | x)) & VS_CK64_SWAR_HI;
 }
 
-/* Power-of-two nonzero XOR offset (eliminates self-loops unconditionally). */
+/* Power-of-two nonzero XOR offset (eliminates self-loops unconditionally).
+ * Fast full-avalanche 32-bit Murmur3 finalizer for 15-bit fingerprint. */
 static inline uint32_t vs_ck64_fp_offset(uint16_t fp, uint32_t bucket_mask) {
-    uint32_t h = (uint32_t)vs_ck64_hash64((uint64_t)fp * 0x5bd1e995ULL) & bucket_mask;
+    uint32_t x = (uint32_t)fp * 0x5bd1e995u;
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    uint32_t h = x & bucket_mask;
     return h ? h : 1u;
 }
 
-static inline uint16_t vs_ck64_make_fp15(uint64_t key) {
-    uint16_t fp = (uint16_t)(vs_ck64_hash64(key ^ 0xA5A5A5A5A5A5A5A5ULL) & 0x7FFFu);
+static inline uint16_t vs_ck64_make_fp15_from_hash(uint64_t h) {
+    /* Upper 15 bits [49..63] are completely disjoint from bucket index [0..25]. */
+    uint16_t fp = (uint16_t)((h >> 49) & 0x7FFFu);
     return fp ? fp : 1u;
+}
+
+static inline uint16_t vs_ck64_make_fp15(uint64_t key) {
+    return vs_ck64_make_fp15_from_hash(vs_ck64_hash64(key));
+}
+
+/* Branchless borrow-free SWAR: fast boolean presence check using pre-broadcast fp15. */
+static inline bool vs_ck64_has_fp_bcast(uint64_t w, uint64_t fp_bcast) {
+    uint64_t d = (w & VS_CK64_SWAR_FP_MASK) ^ fp_bcast;
+    return vs_ck64_zero_mask16(d) != 0ULL;
 }
 
 /* Branchless borrow-free SWAR: find first empty 16-bit lane (fp15 == 0); returns -1 if full. */
@@ -162,19 +188,84 @@ static inline void vs_cuckoo_swar64_fast_free(vs_cuckoo_swar64_fast_t *cf) {
     memset(cf, 0, sizeof(*cf));
 }
 
+/* Cold eviction walk kept out-of-line so Rule 1/2 fast-path inserts avoid
+ * allocating the 8 KiB stack undo trail on every call frame. */
+static VS_CK64_NOINLINE bool vs_ck64_insert_evict_walk(
+    vs_cuckoo_swar64_fast_t *cf,
+    uint32_t b1,
+    uint32_t b2,
+    uint16_t fp
+) {
+    const uint32_t mask = cf->bucket_mask;
+    const uint32_t max_kicks = cf->max_kicks;
+    vs_ck64_undo_t stack_undo[512];
+    vs_ck64_undo_t *undo = stack_undo;
+    if (VS_CK64_UNLIKELY(max_kicks > 512u)) {
+        undo = (vs_ck64_undo_t *)malloc((size_t)max_kicks * sizeof(vs_ck64_undo_t));
+        if (!undo) {
+            cf->stats.failed_inserts++;
+            return false;
+        }
+    }
+
+    uint64_t rng = cf->rng_state;
+    uint32_t b = (vs_ck64_splitmix64(&rng) & 1ULL) ? b1 : b2;
+    uint16_t cur_fp = fp;
+    uint64_t *buckets = cf->buckets;
+    for (uint32_t k = 0u; k < max_kicks; ++k) {
+        uint64_t wb = buckets[b];
+        undo[k].bucket    = b;
+        undo[k].prev_word = wb;
+
+        uint64_t fresh_bits = wb & VS_CK64_SWAR_HI;
+        int s = fresh_bits
+                    ? (vs_ck64_ctz64(fresh_bits) >> 4)
+                    : (int)(vs_ck64_splitmix64(&rng) & 3ULL);
+        uint16_t victim = (uint16_t)((wb >> (s * 16)) & 0x7FFFu);
+        uint64_t lane_mask = 0xFFFFULL << (s * 16);
+        buckets[b] = (wb & ~lane_mask) | ((uint64_t)cur_fp << (s * 16));
+        cur_fp = victim;
+        b ^= vs_ck64_fp_offset(cur_fp, mask);
+
+        uint64_t wn = buckets[b];
+        int es = vs_ck64_find_empty(wn);
+        if (es >= 0) {
+            buckets[b] = wn | ((uint64_t)cur_fp << (es * 16));
+            cf->rng_state = rng;
+            cf->stats.total_kicks += (uint64_t)(k + 1u);
+            cf->stats.inserted++;
+            if (VS_CK64_UNLIKELY(undo != stack_undo)) free(undo);
+            return true;
+        }
+    }
+
+    /* Saturation: atomically restore every mutated bucket in strict reverse order
+     * so ZERO previously inserted items are ever lost (lost_on_fail == 0). */
+    for (uint32_t r = max_kicks; r > 0u; --r) {
+        buckets[undo[r - 1u].bucket] = undo[r - 1u].prev_word;
+    }
+    if (VS_CK64_UNLIKELY(undo != stack_undo)) free(undo);
+    cf->rng_state = rng;
+    cf->stats.total_kicks += (uint64_t)max_kicks;
+    cf->stats.failed_inserts++;
+    cf->stats.rollbacks++;
+    return false;
+}
+
 /* Insert key into fast power-of-two SWAR Cuckoo Filter.
  * Track 1 Fix #2: Atomic on saturation failure — rolls back all kicked buckets
  * in strict reverse order if `max_kicks` is exhausted, guaranteeing lost_on_fail == 0! */
 static inline bool vs_cuckoo_swar64_fast_insert(vs_cuckoo_swar64_fast_t *cf, uint64_t key) {
-    if (!cf || !cf->buckets) return false;
+    if (VS_CK64_UNLIKELY(!cf || !cf->buckets)) return false;
     uint32_t mask = cf->bucket_mask;
-    uint16_t fp   = vs_ck64_make_fp15(key);
-    uint32_t b1   = (uint32_t)vs_ck64_hash64(key) & mask;
+    uint64_t h    = vs_ck64_hash64(key);
+    uint16_t fp   = vs_ck64_make_fp15_from_hash(h);
+    uint32_t b1   = (uint32_t)h & mask;
 
     /* Rule 1: Try b1 first without reading b2 -> true latent randomness (fresh=1). */
     uint64_t w1 = cf->buckets[b1];
     int slot = vs_ck64_find_empty(w1);
-    if (slot >= 0) {
+    if (VS_CK64_LIKELY(slot >= 0)) {
         cf->buckets[b1] = w1 | ((uint64_t)(fp | 0x8000u) << (slot * 16));
         cf->stats.true_fresh_tagged++;
         cf->stats.inserted++;
@@ -185,78 +276,34 @@ static inline bool vs_cuckoo_swar64_fast_insert(vs_cuckoo_swar64_fast_t *cf, uin
     uint32_t b2 = b1 ^ vs_ck64_fp_offset(fp, mask);
     uint64_t w2 = cf->buckets[b2];
     slot = vs_ck64_find_empty(w2);
-    if (slot >= 0) {
+    if (VS_CK64_LIKELY(slot >= 0)) {
         cf->buckets[b2] = w2 | ((uint64_t)fp << (slot * 16));
         cf->stats.inserted++;
         return true;
     }
 
-    /* Rule 3: Both b1 and b2 full -> bounded kick walk with atomic rollback trail.
-     * Zero heap allocation for standard max_kicks <= 512. */
-    vs_ck64_undo_t stack_undo[512];
-    vs_ck64_undo_t *undo = stack_undo;
-    if (cf->max_kicks > 512u) {
-        undo = (vs_ck64_undo_t *)malloc((size_t)cf->max_kicks * sizeof(vs_ck64_undo_t));
-        if (!undo) {
-            cf->stats.failed_inserts++;
-            return false;
-        }
-    }
-
-    uint32_t b = (vs_ck64_splitmix64(&cf->rng_state) & 1ULL) ? b1 : b2;
-    uint16_t cur_fp = fp;
-    for (uint32_t k = 0u; k < cf->max_kicks; ++k) {
-        cf->stats.total_kicks++;
-        uint64_t wb = cf->buckets[b];
-        undo[k].bucket    = b;
-        undo[k].prev_word = wb;
-
-        uint64_t fresh_bits = wb & VS_CK64_SWAR_HI;
-        int s = fresh_bits
-                    ? (vs_ck64_ctz64(fresh_bits) >> 4)
-                    : (int)(vs_ck64_splitmix64(&cf->rng_state) & 3ULL);
-        uint16_t victim = (uint16_t)((wb >> (s * 16)) & 0x7FFFu);
-        uint64_t lane_mask = 0xFFFFULL << (s * 16);
-        cf->buckets[b] = (wb & ~lane_mask) | ((uint64_t)cur_fp << (s * 16));
-        cur_fp = victim;
-        b ^= vs_ck64_fp_offset(cur_fp, mask);
-
-        uint64_t wn = cf->buckets[b];
-        int es = vs_ck64_find_empty(wn);
-        if (es >= 0) {
-            cf->buckets[b] = wn | ((uint64_t)cur_fp << (es * 16));
-            cf->stats.inserted++;
-            if (undo != stack_undo) free(undo);
-            return true;
-        }
-    }
-
-    /* Saturation: atomically restore every mutated bucket in strict reverse order
-     * so ZERO previously inserted items are ever lost (lost_on_fail == 0). */
-    for (uint32_t r = cf->max_kicks; r > 0u; --r) {
-        cf->buckets[undo[r - 1u].bucket] = undo[r - 1u].prev_word;
-    }
-    if (undo != stack_undo) free(undo);
-    cf->stats.failed_inserts++;
-    cf->stats.rollbacks++;
-    return false;
+    /* Rule 3: Both b1 and b2 full -> bounded kick walk with atomic rollback trail. */
+    return vs_ck64_insert_evict_walk(cf, b1, b2, fp);
 }
 
 static inline bool vs_cuckoo_swar64_fast_contains(const vs_cuckoo_swar64_fast_t *cf, uint64_t key) {
-    if (!cf || !cf->buckets) return false;
-    uint32_t mask = cf->bucket_mask;
-    uint16_t fp   = vs_ck64_make_fp15(key);
-    uint32_t b1   = (uint32_t)vs_ck64_hash64(key) & mask;
-    if (vs_ck64_find_fp(cf->buckets[b1], fp) >= 0) return true;
+    if (VS_CK64_UNLIKELY(!cf || !cf->buckets)) return false;
+    uint32_t mask     = cf->bucket_mask;
+    uint64_t h        = vs_ck64_hash64(key);
+    uint16_t fp       = vs_ck64_make_fp15_from_hash(h);
+    uint32_t b1       = (uint32_t)h & mask;
+    uint64_t fp_bcast = (uint64_t)fp * VS_CK64_SWAR_LO;
+    if (vs_ck64_has_fp_bcast(cf->buckets[b1], fp_bcast)) return true;
     uint32_t b2 = b1 ^ vs_ck64_fp_offset(fp, mask);
-    return vs_ck64_find_fp(cf->buckets[b2], fp) >= 0;
+    return vs_ck64_has_fp_bcast(cf->buckets[b2], fp_bcast);
 }
 
 static inline bool vs_cuckoo_swar64_fast_delete(vs_cuckoo_swar64_fast_t *cf, uint64_t key) {
-    if (!cf || !cf->buckets) return false;
+    if (VS_CK64_UNLIKELY(!cf || !cf->buckets)) return false;
     uint32_t mask = cf->bucket_mask;
-    uint16_t fp   = vs_ck64_make_fp15(key);
-    uint32_t b1   = (uint32_t)vs_ck64_hash64(key) & mask;
+    uint64_t h    = vs_ck64_hash64(key);
+    uint16_t fp   = vs_ck64_make_fp15_from_hash(h);
+    uint32_t b1   = (uint32_t)h & mask;
     int s = vs_ck64_find_fp(cf->buckets[b1], fp);
     if (s >= 0) {
         cf->buckets[b1] &= ~(0xFFFFULL << (s * 16));

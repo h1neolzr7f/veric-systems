@@ -33,6 +33,14 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VS_VERIDLL4_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define VS_VERIDLL4_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define VS_VERIDLL4_LIKELY(x)   (x)
+#define VS_VERIDLL4_UNLIKELY(x) (x)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -492,7 +500,9 @@ static inline vs_veridll4_status_t vs_veridll4_add_batch_scalar(
 
 #if defined(__AVX2__)
 static inline __m256i vs_veridll4_mul64_avx2(__m256i a, __m256i b_lo, __m256i b_hi) {
-    __m256i a_hi  = _mm256_srli_epi64(a, 32);
+    /* Offload a_hi extraction to Port-5 vpshufd(0xB1) while keeping 1-cycle
+     * vpsllq(32) for minimal latency on the SplitMix64 dependency chain. */
+    __m256i a_hi  = _mm256_shuffle_epi32(a, 0xB1);
     __m256i lo_lo = _mm256_mul_epu32(a, b_lo);
     __m256i hi_lo = _mm256_mul_epu32(a_hi, b_lo);
     __m256i lo_hi = _mm256_mul_epu32(a, b_hi);
@@ -513,6 +523,23 @@ static inline __m256i vs_veridll4_hash64_avx2(__m256i x) {
     return x;
 }
 
+static inline vs_veridll4_status_t vs_veridll4_drain_pass4_avx2(
+    vs_veridll4_t *v, __m256i k, __m256i p
+) {
+    uint32_t pass = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(p)) & 0x0FU;
+    if (pass != 0U) {
+        uint64_t lanes[4];
+        _mm256_storeu_si256((__m256i *)(void *)lanes, k);
+        while (pass != 0U) {
+            unsigned int lane = vs_veridll4_ctz32_safe(pass);
+            pass &= (pass - 1U);
+            vs_veridll4_status_t st = vs_veridll4_add_key_impl(v, lanes[lane], 1);
+            if (st != VS_VERIDLL4_OK) return st;
+        }
+    }
+    return VS_VERIDLL4_OK;
+}
+
 static inline vs_veridll4_status_t vs_veridll4_add_batch_avx2(
     vs_veridll4_t *v, const uint64_t *items, size_t n
 ) {
@@ -520,71 +547,49 @@ static inline vs_veridll4_status_t vs_veridll4_add_batch_avx2(
     if (n == 0U) return VS_VERIDLL4_OK;
     if (!items) return VS_VERIDLL4_ERR_NULL;
 
-    const __m256i sign_flip = _mm256_set1_epi64x((long long)(-9223372036854775807LL - 1LL));
-    uint64_t cached_mask    = v->ee_mask;
-    __m256i v_mask_s        = _mm256_xor_si256(
-        _mm256_set1_epi64x((long long)cached_mask), sign_flip);
+    const __m256i zero = _mm256_setzero_si256();
+    uint64_t cached_mask = v->ee_mask;
+    /* Because ee_mask = ~0ULL >> min_zeros (top min_zeros bits 0, rest 1),
+     * unsigned (key <= ee_mask) is bit-exact equivalent to (key & ~ee_mask) == 0
+     * for every min_zeros in [0..65] and every 64-bit key! */
+    __m256i v_hi_mask = _mm256_set1_epi64x((long long)(~cached_mask));
 
-    size_t i  = 0U;
-    size_t n8 = n & ~(size_t)7U;
-    for (; i < n8; i += 8U) {
-        __m256i x0       = _mm256_loadu_si256((const __m256i *)(const void *)(items + i));
-        __m256i x1       = _mm256_loadu_si256((const __m256i *)(const void *)(items + i + 4U));
-        __m256i k0       = vs_veridll4_hash64_avx2(x0);
-        __m256i k1       = vs_veridll4_hash64_avx2(x1);
-        __m256i rej0     = _mm256_cmpgt_epi64(_mm256_xor_si256(k0, sign_flip), v_mask_s);
-        __m256i rej1     = _mm256_cmpgt_epi64(_mm256_xor_si256(k1, sign_flip), v_mask_s);
-        __m256i both_rej = _mm256_and_si256(rej0, rej1);
-        if (_mm256_movemask_pd(_mm256_castsi256_pd(both_rej)) != 0x0F) {
-            uint32_t pass0 = (~(uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(rej0))) & 0x0FU;
-            uint32_t pass1 = (~(uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(rej1))) & 0x0FU;
-            if (pass0 != 0U) {
-                uint64_t lanes0[4];
-                _mm256_storeu_si256((__m256i *)(void *)lanes0, k0);
-                while (pass0 != 0U) {
-                    unsigned int lane = vs_veridll4_ctz32_safe(pass0);
-                    pass0 &= (pass0 - 1U);
-                    vs_veridll4_status_t st = vs_veridll4_add_key_impl(v, lanes0[lane], 1);
-                    if (st != VS_VERIDLL4_OK) return st;
-                }
-            }
-            if (pass1 != 0U) {
-                uint64_t lanes1[4];
-                _mm256_storeu_si256((__m256i *)(void *)lanes1, k1);
-                while (pass1 != 0U) {
-                    unsigned int lane = vs_veridll4_ctz32_safe(pass1);
-                    pass1 &= (pass1 - 1U);
-                    vs_veridll4_status_t st = vs_veridll4_add_key_impl(v, lanes1[lane], 1);
-                    if (st != VS_VERIDLL4_OK) return st;
-                }
-            }
+    size_t i   = 0U;
+    size_t n16 = n & ~(size_t)15U;
+    /* 16-wide (4x4) AVX2 unroll hides 5-cycle vpmuludq latency & checks 16 items per vptest */
+    for (; i < n16; i += 16U) {
+        __m256i k0 = vs_veridll4_hash64_avx2(_mm256_loadu_si256((const __m256i *)(const void *)(items + i + 0U)));
+        __m256i k1 = vs_veridll4_hash64_avx2(_mm256_loadu_si256((const __m256i *)(const void *)(items + i + 4U)));
+        __m256i k2 = vs_veridll4_hash64_avx2(_mm256_loadu_si256((const __m256i *)(const void *)(items + i + 8U)));
+        __m256i k3 = vs_veridll4_hash64_avx2(_mm256_loadu_si256((const __m256i *)(const void *)(items + i + 12U)));
+        __m256i p0 = _mm256_cmpeq_epi64(_mm256_and_si256(k0, v_hi_mask), zero);
+        __m256i p1 = _mm256_cmpeq_epi64(_mm256_and_si256(k1, v_hi_mask), zero);
+        __m256i p2 = _mm256_cmpeq_epi64(_mm256_and_si256(k2, v_hi_mask), zero);
+        __m256i p3 = _mm256_cmpeq_epi64(_mm256_and_si256(k3, v_hi_mask), zero);
+        __m256i any_pass = _mm256_or_si256(_mm256_or_si256(p0, p1), _mm256_or_si256(p2, p3));
+        if (VS_VERIDLL4_UNLIKELY(!_mm256_testz_si256(any_pass, any_pass))) {
+            vs_veridll4_status_t st;
+            if ((st = vs_veridll4_drain_pass4_avx2(v, k0, p0)) != VS_VERIDLL4_OK) return st;
+            if ((st = vs_veridll4_drain_pass4_avx2(v, k1, p1)) != VS_VERIDLL4_OK) return st;
+            if ((st = vs_veridll4_drain_pass4_avx2(v, k2, p2)) != VS_VERIDLL4_OK) return st;
+            if ((st = vs_veridll4_drain_pass4_avx2(v, k3, p3)) != VS_VERIDLL4_OK) return st;
             if (v->ee_mask != cached_mask) {
                 cached_mask = v->ee_mask;
-                v_mask_s = _mm256_xor_si256(
-                    _mm256_set1_epi64x((long long)cached_mask), sign_flip);
+                v_hi_mask = _mm256_set1_epi64x((long long)(~cached_mask));
             }
         }
     }
 
     size_t n4 = n & ~(size_t)3U;
     for (; i < n4; i += 4U) {
-        __m256i x = _mm256_loadu_si256((const __m256i *)(const void *)(items + i));
-        __m256i k = vs_veridll4_hash64_avx2(x);
-        __m256i rej = _mm256_cmpgt_epi64(_mm256_xor_si256(k, sign_flip), v_mask_s);
-        uint32_t pass_bits = (~(uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(rej))) & 0x0FU;
-        if (pass_bits != 0U) {
-            uint64_t lanes[4];
-            _mm256_storeu_si256((__m256i *)(void *)lanes, k);
-            while (pass_bits != 0U) {
-                unsigned int lane = vs_veridll4_ctz32_safe(pass_bits);
-                pass_bits &= (pass_bits - 1U);
-                vs_veridll4_status_t st = vs_veridll4_add_key_impl(v, lanes[lane], 1);
-                if (st != VS_VERIDLL4_OK) return st;
-            }
+        __m256i k = vs_veridll4_hash64_avx2(_mm256_loadu_si256((const __m256i *)(const void *)(items + i)));
+        __m256i p = _mm256_cmpeq_epi64(_mm256_and_si256(k, v_hi_mask), zero);
+        if (VS_VERIDLL4_UNLIKELY(!_mm256_testz_si256(p, p))) {
+            vs_veridll4_status_t st = vs_veridll4_drain_pass4_avx2(v, k, p);
+            if (st != VS_VERIDLL4_OK) return st;
             if (v->ee_mask != cached_mask) {
                 cached_mask = v->ee_mask;
-                v_mask_s = _mm256_xor_si256(
-                    _mm256_set1_epi64x((long long)cached_mask), sign_flip);
+                v_hi_mask = _mm256_set1_epi64x((long long)(~cached_mask));
             }
         }
     }

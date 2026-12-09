@@ -33,6 +33,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -99,21 +100,60 @@ static inline int vs_e8q_mr_is_finite_f(float x) {
 
 static inline void vs_e8q_fwht_pow2_inplace_f32(float *v, size_t n) {
     if (!v || n <= 1u) return;
+    const float inv_sqrt = 1.0f / sqrtf((float)n);
+#if defined(__AVX2__)
+    if (n >= 8u) {
+        /* Fused in-register AVX2 8-point base case (stages h = 1, 2, 4 in 1 pass!) */
+        const __m256 sign_h1 = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+        const __m256 sign_h2 = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+        const __m256 sign_h4 = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, -0.0f, -0.0f, -0.0f, -0.0f);
+        const __m256 vs      = _mm256_set1_ps(inv_sqrt);
+
+        for (size_t i = 0u; i < n; i += 8u) {
+            __m256 x = _mm256_loadu_ps(v + i);
+            x = _mm256_add_ps(_mm256_xor_ps(x, sign_h1), _mm256_permute_ps(x, 0xB1));
+            x = _mm256_add_ps(_mm256_xor_ps(x, sign_h2), _mm256_permute_ps(x, 0x4E));
+            x = _mm256_add_ps(_mm256_xor_ps(x, sign_h4), _mm256_permute2f128_ps(x, x, 0x01));
+            if (n == 8u) x = _mm256_mul_ps(x, vs);
+            _mm256_storeu_ps(v + i, x);
+        }
+        if (n == 8u) return;
+
+        /* Intermediate stages h = 8, 16, ..., n/4 */
+        size_t half_n = n >> 1u;
+        for (size_t h = 8u; h < half_n; h <<= 1u) {
+            size_t step = h << 1u;
+            for (size_t i = 0u; i < n; i += step) {
+                float *a = v + i;
+                float *b = a + h;
+                for (size_t j = 0u; j < h; j += 8u) {
+                    __m256 va = _mm256_loadu_ps(a + j);
+                    __m256 vb = _mm256_loadu_ps(b + j);
+                    _mm256_storeu_ps(a + j, _mm256_add_ps(va, vb));
+                    _mm256_storeu_ps(b + j, _mm256_sub_ps(va, vb));
+                }
+            }
+        }
+        /* Final stage h = n/2 fused with 1/sqrt(n) scaling (eliminates extra memory pass) */
+        {
+            float *a = v;
+            float *b = v + half_n;
+            for (size_t j = 0u; j < half_n; j += 8u) {
+                __m256 va = _mm256_loadu_ps(a + j);
+                __m256 vb = _mm256_loadu_ps(b + j);
+                _mm256_storeu_ps(a + j, _mm256_mul_ps(_mm256_add_ps(va, vb), vs));
+                _mm256_storeu_ps(b + j, _mm256_mul_ps(_mm256_sub_ps(va, vb), vs));
+            }
+        }
+        return;
+    }
+#endif
     for (size_t h = 1u; h < n; h <<= 1u) {
         size_t step = h << 1u;
         for (size_t i = 0u; i < n; i += step) {
             float *a = v + i;
             float *b = a + h;
-            size_t j = 0u;
-#if defined(__AVX2__)
-            for (; j + 8u <= h; j += 8u) {
-                __m256 va = _mm256_loadu_ps(a + j);
-                __m256 vb = _mm256_loadu_ps(b + j);
-                _mm256_storeu_ps(a + j, _mm256_add_ps(va, vb));
-                _mm256_storeu_ps(b + j, _mm256_sub_ps(va, vb));
-            }
-#endif
-            for (; j < h; ++j) {
+            for (size_t j = 0u; j < h; ++j) {
                 float x = a[j];
                 float y = b[j];
                 a[j] = x + y;
@@ -121,15 +161,7 @@ static inline void vs_e8q_fwht_pow2_inplace_f32(float *v, size_t n) {
             }
         }
     }
-    float inv_sqrt = 1.0f / sqrtf((float)n);
-    size_t i = 0u;
-#if defined(__AVX2__)
-    __m256 vs = _mm256_set1_ps(inv_sqrt);
-    for (; i + 8u <= n; i += 8u) {
-        _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), vs));
-    }
-#endif
-    for (; i < n; ++i) {
+    for (size_t i = 0u; i < n; ++i) {
         v[i] *= inv_sqrt;
     }
 }
@@ -175,14 +207,48 @@ static inline uint64_t vs_e8q_splitmix64(uint64_t *state) {
     return z ^ (z >> 31);
 }
 
+/* 100% branchless Rademacher (+/-1) diagonal sign flip (eliminates ~50% branch
+ * misprediction penalty on random SplitMix64 bits; bit-exact with scalar `-vec[i]`). */
 static inline void vs_e8q_apply_rademacher_f32(float *vec, size_t dim, uint64_t *st) {
-    uint64_t bits = 0ULL;
-    for (size_t i = 0u; i < dim; ++i) {
-        if ((i & 63u) == 0u) bits = vs_e8q_splitmix64(st);
-        if ((bits >> (i & 63u)) & 1ULL) {
-            vec[i] = -vec[i];
+    size_t i = 0u;
+#if defined(__AVX2__)
+    const __m256i shifts   = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    const __m256i sign_bit = _mm256_set1_epi32(-2147483647 - 1);
+    for (; i + 64u <= dim; i += 64u) {
+        uint64_t bits = vs_e8q_splitmix64(st);
+        for (size_t g = 0u; g < 8u; ++g) {
+            int b8 = (int)((bits >> (g * 8u)) & 0xFFULL);
+            __m256i sm = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(b8), shifts), sign_bit);
+            __m256 vx  = _mm256_loadu_ps(vec + i + g * 8u);
+            _mm256_storeu_ps(vec + i + g * 8u, _mm256_xor_ps(vx, _mm256_castsi256_ps(sm)));
         }
     }
+    if (i < dim) {
+        uint64_t bits = vs_e8q_splitmix64(st);
+        size_t off = 0u;
+        for (; i + 8u <= dim; i += 8u, off += 8u) {
+            int b8 = (int)((bits >> off) & 0xFFULL);
+            __m256i sm = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(b8), shifts), sign_bit);
+            __m256 vx  = _mm256_loadu_ps(vec + i);
+            _mm256_storeu_ps(vec + i, _mm256_xor_ps(vx, _mm256_castsi256_ps(sm)));
+        }
+        for (; i < dim; ++i, ++off) {
+            uint32_t u = 0u;
+            memcpy(&u, vec + i, sizeof(u));
+            u ^= (uint32_t)(((bits >> off) & 1ULL) << 31);
+            memcpy(vec + i, &u, sizeof(u));
+        }
+    }
+#else
+    uint64_t bits = 0ULL;
+    for (; i < dim; ++i) {
+        if ((i & 63u) == 0u) bits = vs_e8q_splitmix64(st);
+        uint32_t u = 0u;
+        memcpy(&u, vec + i, sizeof(u));
+        u ^= (uint32_t)(((bits >> (i & 63u)) & 1ULL) << 31);
+        memcpy(vec + i, &u, sizeof(u));
+    }
+#endif
 }
 
 /* Orthogonal Randomized Hadamard Transform (RHT):
@@ -233,56 +299,56 @@ static inline int vs_e8q_rht_inplace_f32(float *vec, size_t dim, uint64_t seed) 
  * ============================================================================ */
 
 static inline uint8_t vs_e8q_cfs_encode_block8(const float x[8]) {
-    static const uint8_t P[4][2][2] = {
-        { {0u, 2u}, {1u, 4u} },
-        { {0u, 4u}, {1u, 2u} },
-        { {0u, 1u}, {5u, 6u} },
-        { {0u, 1u}, {4u, 7u} }
+    /* Branchless single-word config selection (packs (r<<5)|(g<<3)|(k<<2))
+     * so all 4 C_FS partition comparisons compile cleanly to branchless cmovs. */
+    const float a0 = fabsf(x[0]), a1 = fabsf(x[1]), a2 = fabsf(x[2]), a3 = fabsf(x[3]);
+    const float a4 = fabsf(x[4]), a5 = fabsf(x[5]), a6 = fabsf(x[6]), a7 = fabsf(x[7]);
+
+    float lp0 = a0 + a2, lp1 = a1 + a4, rp0 = a3 + a5, rp1 = a6 + a7;
+    uint32_t best_cfg = ((lp1 > lp0) ? (1u << 5) : 0u) | ((rp1 > rp0) ? (1u << 2) : 0u);
+    float best_score  = ((lp1 > lp0) ? lp1 : lp0) + ((rp1 > rp0) ? rp1 : rp0);
+
+    lp0 = a0 + a4; lp1 = a1 + a2; rp0 = a3 + a6; rp1 = a5 + a7;
+    float s1 = ((lp1 > lp0) ? lp1 : lp0) + ((rp1 > rp0) ? rp1 : rp0);
+    uint32_t cfg1 = (1u << 3) | ((lp1 > lp0) ? (1u << 5) : 0u) | ((rp1 > rp0) ? (1u << 2) : 0u);
+    if (s1 > best_score) { best_score = s1; best_cfg = cfg1; }
+
+    float a01 = a0 + a1, a56 = a5 + a6;
+    rp0 = a3 + a7; rp1 = a2 + a4;
+    float s2 = ((a56 > a01) ? a56 : a01) + ((rp1 > rp0) ? rp1 : rp0);
+    uint32_t cfg2 = (2u << 3) | ((a56 > a01) ? (1u << 5) : 0u) | ((rp1 > rp0) ? (1u << 2) : 0u);
+    if (s2 > best_score) { best_score = s2; best_cfg = cfg2; }
+
+    lp1 = a4 + a7; rp0 = a2 + a3;
+    float s3 = ((lp1 > a01) ? lp1 : a01) + ((a56 > rp0) ? a56 : rp0);
+    uint32_t cfg3 = (3u << 3) | ((lp1 > a01) ? (1u << 5) : 0u) | ((a56 > rp0) ? (1u << 2) : 0u);
+    if (s3 > best_score) { best_cfg = cfg3; }
+
+    /* Packed 16-entry LUT indexed by (g << 2) | (r << 1) | k -> (l0_idx, l1_idx, q0_idx, q1_idx) */
+    static const uint8_t P_IDX[8][2] = {
+        {0u, 2u}, {1u, 4u}, {0u, 4u}, {1u, 2u},
+        {0u, 1u}, {5u, 6u}, {0u, 1u}, {4u, 7u}
     };
-    static const uint8_t Q[4][2][2] = {
-        { {3u, 5u}, {6u, 7u} },
-        { {3u, 6u}, {5u, 7u} },
-        { {3u, 7u}, {2u, 4u} },
-        { {2u, 3u}, {5u, 6u} }
+    static const uint8_t Q_IDX[8][2] = {
+        {3u, 5u}, {6u, 7u}, {3u, 6u}, {5u, 7u},
+        {3u, 7u}, {2u, 4u}, {2u, 3u}, {5u, 6u}
     };
 
-    float ax[8];
-    for (int i = 0; i < 8; ++i) ax[i] = fabsf(x[i]);
+    uint32_t g  = (best_cfg >> 3) & 3u;
+    uint32_t pi = (g << 1) | ((best_cfg >> 5) & 1u);
+    uint32_t qi = (g << 1) | ((best_cfg >> 2) & 1u);
 
-    float best_score = -1.0f;
-    uint32_t best_g = 0u, best_r = 0u, best_k = 0u;
-    for (uint32_t g = 0u; g < 4u; ++g) {
-        float lp0 = ax[P[g][0][0]] + ax[P[g][0][1]];
-        float lp1 = ax[P[g][1][0]] + ax[P[g][1][1]];
-        uint32_t r = (lp1 > lp0) ? 1u : 0u;
-        float best_l = (r == 1u) ? lp1 : lp0;
+    float l0 = x[P_IDX[pi][0]];
+    float l1 = x[P_IDX[pi][1]];
+    float q0 = x[Q_IDX[qi][0]];
+    float q1 = x[Q_IDX[qi][1]];
 
-        float rp0 = ax[Q[g][0][0]] + ax[Q[g][0][1]];
-        float rp1 = ax[Q[g][1][0]] + ax[Q[g][1][1]];
-        uint32_t k = (rp1 > rp0) ? 1u : 0u;
-        float best_r_val = (k == 1u) ? rp1 : rp0;
+    uint32_t sl0 = (l0 < 0.0f) ? 1u : 0u;
+    uint32_t sl1 = (l1 < 0.0f) ? 1u : 0u;
+    uint32_t sq0 = (q0 < 0.0f) ? 1u : 0u;
+    uint32_t sq1 = (q1 < 0.0f) ? 1u : 0u;
 
-        float score = best_l + best_r_val;
-        if (score > best_score) {
-            best_score = score;
-            best_g = g;
-            best_r = r;
-            best_k = k;
-        }
-    }
-
-    float l0 = x[P[best_g][best_r][0]];
-    float l1 = x[P[best_g][best_r][1]];
-    float r0 = x[Q[best_g][best_k][0]];
-    float r1 = x[Q[best_g][best_k][1]];
-
-    uint32_t f0 = (l0 < 0.0f) ? 1u : 0u;
-    uint32_t d0 = ((l0 < 0.0f) != (l1 < 0.0f)) ? 1u : 0u;
-    uint32_t f1 = (r0 < 0.0f) ? 1u : 0u;
-    uint32_t d1 = ((r0 < 0.0f) != (r1 < 0.0f)) ? 1u : 0u;
-
-    return (uint8_t)((f0 << 7) | (d0 << 6) | (best_r << 5) |
-                     (best_g << 3) | (best_k << 2) | (d1 << 1) | f1);
+    return (uint8_t)(best_cfg | (sl0 << 7) | ((sl0 ^ sl1) << 6) | ((sq0 ^ sq1) << 1) | sq0);
 }
 
 static inline void vs_e8q_cfs_build_flut_block8(const float q[8], float flut0[16], float flut1[16]) {
@@ -387,8 +453,30 @@ static inline int vs_e8q_build_midrise_lut(
 ) {
     if (!flut0 || !flut1 || !ulut0 || !ulut1 || !out_scale) return VS_E8Q_MR_ERR_NULL;
     if (L == 0u || L > (size_t)VS_E8Q_MR_MAX_BLOCKS) return VS_E8Q_MR_ERR_DIM;
-    size_t n = L * 16u;
+    const size_t n = L * 16u;
     float max_abs = 0.0f;
+#if defined(__AVX2__)
+    {
+        const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+        __m256 vmax = _mm256_setzero_ps();
+        __m256i bad = _mm256_setzero_si256();
+        for (size_t i = 0u; i < n; i += 8u) {
+            __m256 va = _mm256_loadu_ps(flut0 + i);
+            __m256 vb = _mm256_loadu_ps(flut1 + i);
+            __m256i ea = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(va), exp_mask), exp_mask);
+            __m256i eb = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(vb), exp_mask), exp_mask);
+            bad = _mm256_or_si256(bad, _mm256_or_si256(ea, eb));
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(va, abs_mask));
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(vb, abs_mask));
+        }
+        if (!_mm256_testz_si256(bad, bad)) return VS_E8Q_MR_ERR_NAN;
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0xB1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        max_abs = _mm_cvtss_f32(m128);
+    }
+#else
     for (size_t i = 0u; i < n; ++i) {
         float a = flut0[i];
         float b = flut1[i];
@@ -396,15 +484,43 @@ static inline int vs_e8q_build_midrise_lut(
         if (fabsf(a) > max_abs) max_abs = fabsf(a);
         if (fabsf(b) > max_abs) max_abs = fabsf(b);
     }
+#endif
     float scale = max_abs / 127.5f;
     if (scale == 0.0f || !isfinite(scale)) {
-        for (size_t i = 0u; i < n; ++i) {
-            ulut0[i] = 128u;
-            ulut1[i] = 128u;
-        }
+        memset(ulut0, 128, n);
+        memset(ulut1, 128, n);
         *out_scale = 0.0f;
         return VS_E8Q_MR_OK;
     }
+#if defined(__AVX2__)
+    {
+        const __m256 vscale = _mm256_set1_ps(scale);
+        const __m256 v128   = _mm256_set1_ps(128.0f);
+        const __m256 vzero  = _mm256_setzero_ps();
+        const __m256 v255   = _mm256_set1_ps(255.0f);
+        for (size_t i = 0u; i < n; i += 16u) {
+            __m256 f0_lo = _mm256_floor_ps(_mm256_add_ps(v128, _mm256_div_ps(_mm256_loadu_ps(flut0 + i), vscale)));
+            __m256 f0_hi = _mm256_floor_ps(_mm256_add_ps(v128, _mm256_div_ps(_mm256_loadu_ps(flut0 + i + 8u), vscale)));
+            __m256i i0_lo = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(f0_lo, vzero), v255));
+            __m256i i0_hi = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(f0_hi, vzero), v255));
+            __m256i p16_0 = _mm256_packus_epi32(i0_lo, i0_hi);
+            __m256i p8_0  = _mm256_packus_epi16(p16_0, p16_0);
+            /* lo128(p8) = [0..3, 8..11, ...], hi128(p8) = [4..7, 12..15, ...]
+             * unpacklo_epi32 interleaves dwords -> [0..3, 4..7, 8..11, 12..15] exact! */
+            __m128i out0  = _mm_unpacklo_epi32(_mm256_castsi256_si128(p8_0), _mm256_extracti128_si256(p8_0, 1));
+            _mm_storeu_si128((__m128i *)(void *)(ulut0 + i), out0);
+
+            __m256 f1_lo = _mm256_floor_ps(_mm256_add_ps(v128, _mm256_div_ps(_mm256_loadu_ps(flut1 + i), vscale)));
+            __m256 f1_hi = _mm256_floor_ps(_mm256_add_ps(v128, _mm256_div_ps(_mm256_loadu_ps(flut1 + i + 8u), vscale)));
+            __m256i i1_lo = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(f1_lo, vzero), v255));
+            __m256i i1_hi = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(f1_hi, vzero), v255));
+            __m256i p16_1 = _mm256_packus_epi32(i1_lo, i1_hi);
+            __m256i p8_1  = _mm256_packus_epi16(p16_1, p16_1);
+            __m128i out1  = _mm_unpacklo_epi32(_mm256_castsi256_si128(p8_1), _mm256_extracti128_si256(p8_1, 1));
+            _mm_storeu_si128((__m128i *)(void *)(ulut1 + i), out1);
+        }
+    }
+#else
     for (size_t i = 0u; i < n; ++i) {
         int q0 = (int)floorf(128.0f + flut0[i] / scale);
         int q1 = (int)floorf(128.0f + flut1[i] / scale);
@@ -413,6 +529,7 @@ static inline int vs_e8q_build_midrise_lut(
         ulut0[i] = (uint8_t)q0;
         ulut1[i] = (uint8_t)q1;
     }
+#endif
     *out_scale = scale;
     return VS_E8Q_MR_OK;
 }
@@ -653,7 +770,43 @@ static inline int vs_e8q_scan_midrise_vpavgb_opt(
     if (rc != VS_E8Q_MR_OK) return rc;
 
     if (L <= (size_t)VS_E8Q_MR_VPAVGB_U16_MAX_L) {
-        for (size_t b = 0u; b < n_batches; ++b) {
+        size_t b = 0u;
+        /* 2-batch lockstep (64 vectors/pass): amortizes LUT broadcast across 2 batches */
+        for (; b + 1u < n_batches; b += 2u) {
+            __m256i ae0 = zero, ao0 = zero;
+            __m256i ae1 = zero, ao1 = zero;
+            const uint8_t *cb0 = codes_opt + (b + 0u) * L * 32u;
+            const uint8_t *cb1 = codes_opt + (b + 1u) * L * 32u;
+            for (size_t l = 0u; l < L; ++l) {
+                __m256i t0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)(lut0 + l * 16u)));
+                __m256i t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)(lut1 + l * 16u)));
+
+                __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)(cb0 + l * 32u));
+                __m256i v00 = _mm256_xor_si256(
+                    _mm256_shuffle_epi8(t0, _mm256_and_si256(_mm256_srli_epi16(c0, 2), mask0f)),
+                    _mm256_cmpgt_epi8(zero, c0));
+                __m256i v01 = _mm256_xor_si256(
+                    _mm256_shuffle_epi8(t1, _mm256_and_si256(c0, mask0f)),
+                    _mm256_cmpgt_epi8(zero, _mm256_add_epi8(c0, c0)));
+                __m256i avg0 = _mm256_avg_epu8(v00, v01);
+                ae0 = _mm256_add_epi16(ae0, _mm256_and_si256(avg0, mask00ff));
+                ao0 = _mm256_add_epi16(ao0, _mm256_srli_epi16(avg0, 8));
+
+                __m256i c1 = _mm256_loadu_si256((const __m256i *)(const void *)(cb1 + l * 32u));
+                __m256i v10 = _mm256_xor_si256(
+                    _mm256_shuffle_epi8(t0, _mm256_and_si256(_mm256_srli_epi16(c1, 2), mask0f)),
+                    _mm256_cmpgt_epi8(zero, c1));
+                __m256i v11 = _mm256_xor_si256(
+                    _mm256_shuffle_epi8(t1, _mm256_and_si256(c1, mask0f)),
+                    _mm256_cmpgt_epi8(zero, _mm256_add_epi8(c1, c1)));
+                __m256i avg1 = _mm256_avg_epu8(v10, v11);
+                ae1 = _mm256_add_epi16(ae1, _mm256_and_si256(avg1, mask00ff));
+                ao1 = _mm256_add_epi16(ao1, _mm256_srli_epi16(avg1, 8));
+            }
+            vs_e8q_mr_store_u16_eo_to_u32(ae0, ao0, out_scores + (b + 0u) * 32u);
+            vs_e8q_mr_store_u16_eo_to_u32(ae1, ao1, out_scores + (b + 1u) * 32u);
+        }
+        for (; b < n_batches; ++b) {
             __m256i ae = zero, ao = zero;
             const uint8_t *cb = codes_opt + b * L * 32u;
             for (size_t l = 0u; l < L; ++l) {

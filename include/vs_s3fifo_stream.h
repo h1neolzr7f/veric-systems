@@ -30,6 +30,14 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VS_S3RC_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define VS_S3RC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define VS_S3RC_LIKELY(x)   (x)
+#define VS_S3RC_UNLIKELY(x) (x)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -89,7 +97,9 @@ static inline size_t vs_s3rc_next_pow2(size_t n) {
 static inline vs_s3rc_status_t vs_s3rc_ht_init(vs_s3rc_ht_t *ht, size_t expected_max) {
     memset(ht, 0, sizeof(*ht));
     if (expected_max > (SIZE_MAX / 4U)) return VS_S3RC_ERR_OVERFLOW;
-    size_t cap = vs_s3rc_next_pow2(expected_max * 2U + 4U);
+    /* Keep <= 50% load without rounding power-of-two capacities up by 2x
+     * (e.g., 4096 -> 8192 slots = 128 KiB L2-resident instead of 16384 = 256 KiB). */
+    size_t cap = vs_s3rc_next_pow2(expected_max * 2U);
     if (cap == 0U || cap > (SIZE_MAX / sizeof(vs_s3rc_ht_slot_t))) return VS_S3RC_ERR_OVERFLOW;
     ht->slots = (vs_s3rc_ht_slot_t *)calloc(cap, sizeof(vs_s3rc_ht_slot_t));
     if (!ht->slots) return VS_S3RC_ERR_NOMEM;
@@ -104,24 +114,36 @@ static inline void vs_s3rc_ht_free(vs_s3rc_ht_t *ht) {
     memset(ht, 0, sizeof(*ht));
 }
 
-static inline int vs_s3rc_ht_find(const vs_s3rc_ht_t *ht, uint64_t key, uint32_t *out_val) {
-    size_t idx = (size_t)vs_s3rc_hash64(key) & ht->mask;
+static inline int vs_s3rc_ht_find_h(
+    const vs_s3rc_ht_t *ht, uint64_t key, uint64_t h, uint32_t *out_val
+) {
+    const size_t mask = ht->mask;
+    const vs_s3rc_ht_slot_t *slots = ht->slots;
+    size_t idx = (size_t)h & mask;
     for (size_t step = 0U; step < ht->cap; ++step) {
-        const vs_s3rc_ht_slot_t *s = &ht->slots[idx];
+        const vs_s3rc_ht_slot_t *s = &slots[idx];
         if (!s->used) return 0;
         if (s->key == key) {
             if (out_val) *out_val = s->val;
             return 1;
         }
-        idx = (idx + 1U) & ht->mask;
+        idx = (idx + 1U) & mask;
     }
     return 0;
 }
 
-static inline int vs_s3rc_ht_insert(vs_s3rc_ht_t *ht, uint64_t key, uint32_t val) {
-    size_t idx = (size_t)vs_s3rc_hash64(key) & ht->mask;
+static inline int vs_s3rc_ht_find(const vs_s3rc_ht_t *ht, uint64_t key, uint32_t *out_val) {
+    return vs_s3rc_ht_find_h(ht, key, vs_s3rc_hash64(key), out_val);
+}
+
+static inline int vs_s3rc_ht_insert_h(
+    vs_s3rc_ht_t *ht, uint64_t key, uint64_t h, uint32_t val
+) {
+    const size_t mask = ht->mask;
+    vs_s3rc_ht_slot_t *slots = ht->slots;
+    size_t idx = (size_t)h & mask;
     for (size_t step = 0U; step < ht->cap; ++step) {
-        vs_s3rc_ht_slot_t *s = &ht->slots[idx];
+        vs_s3rc_ht_slot_t *s = &slots[idx];
         if (!s->used) {
             s->key  = key;
             s->val  = val;
@@ -133,33 +155,69 @@ static inline int vs_s3rc_ht_insert(vs_s3rc_ht_t *ht, uint64_t key, uint32_t val
             s->val = val;
             return 0;
         }
-        idx = (idx + 1U) & ht->mask;
+        idx = (idx + 1U) & mask;
     }
     return -1;
 }
 
-static inline int vs_s3rc_ht_delete(vs_s3rc_ht_t *ht, uint64_t key) {
-    size_t idx = (size_t)vs_s3rc_hash64(key) & ht->mask;
+static inline int vs_s3rc_ht_insert(vs_s3rc_ht_t *ht, uint64_t key, uint32_t val) {
+    return vs_s3rc_ht_insert_h(ht, key, vs_s3rc_hash64(key), val);
+}
+
+static inline void vs_s3rc_ht_erase_at(vs_s3rc_ht_t *ht, size_t hole) {
+    const size_t mask = ht->mask;
+    vs_s3rc_ht_slot_t *slots = ht->slots;
+    size_t cur = (hole + 1U) & mask;
+    while (slots[cur].used) {
+        size_t home      = (size_t)vs_s3rc_hash64(slots[cur].key) & mask;
+        size_t dist_cur  = (cur  - home) & mask;
+        size_t dist_hole = (hole - home) & mask;
+        if (dist_hole < dist_cur) {
+            slots[hole] = slots[cur];
+            hole = cur;
+        }
+        cur = (cur + 1U) & mask;
+    }
+    slots[hole].used = 0U;
+    ht->len--;
+}
+
+static inline int vs_s3rc_ht_delete_h(vs_s3rc_ht_t *ht, uint64_t key, uint64_t h) {
+    const size_t mask = ht->mask;
+    const vs_s3rc_ht_slot_t *slots = ht->slots;
+    size_t idx = (size_t)h & mask;
     for (size_t step = 0U; step < ht->cap; ++step) {
-        if (!ht->slots[idx].used) return 0;
-        if (ht->slots[idx].key == key) {
-            size_t hole = idx;
-            size_t cur  = (hole + 1U) & ht->mask;
-            while (ht->slots[cur].used) {
-                size_t home      = (size_t)vs_s3rc_hash64(ht->slots[cur].key) & ht->mask;
-                size_t dist_cur  = (cur  - home) & ht->mask;
-                size_t dist_hole = (hole - home) & ht->mask;
-                if (dist_hole < dist_cur) {
-                    ht->slots[hole] = ht->slots[cur];
-                    hole = cur;
-                }
-                cur = (cur + 1U) & ht->mask;
-            }
-            ht->slots[hole].used = 0U;
-            ht->len--;
+        if (!slots[idx].used) return 0;
+        if (slots[idx].key == key) {
+            vs_s3rc_ht_erase_at(ht, idx);
             return 1;
         }
-        idx = (idx + 1U) & ht->mask;
+        idx = (idx + 1U) & mask;
+    }
+    return 0;
+}
+
+static inline int vs_s3rc_ht_delete(vs_s3rc_ht_t *ht, uint64_t key) {
+    return vs_s3rc_ht_delete_h(ht, key, vs_s3rc_hash64(key));
+}
+
+/* Single-probe conditional delete: erases key iff present AND val == expected_val. */
+static inline int vs_s3rc_ht_delete_if_val_h(
+    vs_s3rc_ht_t *ht, uint64_t key, uint64_t h, uint32_t expected_val
+) {
+    const size_t mask = ht->mask;
+    const vs_s3rc_ht_slot_t *slots = ht->slots;
+    size_t idx = (size_t)h & mask;
+    for (size_t step = 0U; step < ht->cap; ++step) {
+        if (!slots[idx].used) return 0;
+        if (slots[idx].key == key) {
+            if (slots[idx].val == expected_val) {
+                vs_s3rc_ht_erase_at(ht, idx);
+                return 1;
+            }
+            return 0;
+        }
+        idx = (idx + 1U) & mask;
     }
     return 0;
 }
@@ -263,39 +321,39 @@ static inline vs_s3rc_status_t vs_s3fifo_init(vs_s3fifo_cache_t *c, size_t capac
     return VS_S3RC_OK;
 }
 
-static inline void vs_s3fifo_push_ghost(vs_s3fifo_cache_t *c, uint64_t key) {
+static inline void vs_s3fifo_push_ghost_h(vs_s3fifo_cache_t *c, uint64_t key, uint64_t key_h) {
     if (c->g_len == c->cap_g) {
-        uint64_t oldest = c->g_ring[c->g_head];
+        uint32_t old_pos = (uint32_t)c->g_head;
+        uint64_t oldest  = c->g_ring[old_pos];
         c->g_head++;
-        if (c->g_head == c->cap_g) c->g_head = 0U;
+        if (VS_S3RC_UNLIKELY(c->g_head == c->cap_g)) c->g_head = 0U;
         c->g_len--;
-        uint32_t slot_tag = 0U;
-        if (vs_s3rc_ht_find(&c->ghost_ht, oldest, &slot_tag)) {
-            if (slot_tag == (uint32_t)((c->g_head == 0U ? c->cap_g : c->g_head) - 1U)) {
-                (void)vs_s3rc_ht_delete(&c->ghost_ht, oldest);
-            }
-        }
+        (void)vs_s3rc_ht_delete_if_val_h(&c->ghost_ht, oldest, vs_s3rc_hash64(oldest), old_pos);
     }
     uint32_t pos = (uint32_t)c->g_tail;
     c->g_ring[c->g_tail] = key;
     c->g_tail++;
-    if (c->g_tail == c->cap_g) c->g_tail = 0U;
+    if (VS_S3RC_UNLIKELY(c->g_tail == c->cap_g)) c->g_tail = 0U;
     c->g_len++;
-    (void)vs_s3rc_ht_insert(&c->ghost_ht, key, pos);
+    (void)vs_s3rc_ht_insert_h(&c->ghost_ht, key, key_h, pos);
+}
+
+static inline void vs_s3fifo_push_ghost(vs_s3fifo_cache_t *c, uint64_t key) {
+    vs_s3fifo_push_ghost_h(c, key, vs_s3rc_hash64(key));
 }
 
 static inline uint32_t vs_s3fifo_evict_main_one(vs_s3fifo_cache_t *c) {
     for (;;) {
         uint32_t idx = c->m_ring[c->m_head];
         c->m_head++;
-        if (c->m_head == c->cap_m) c->m_head = 0U;
+        if (VS_S3RC_UNLIKELY(c->m_head == c->cap_m)) c->m_head = 0U;
         c->m_len--;
 
         if (c->nodes[idx].freq > 0U) {
             c->nodes[idx].freq--;
             c->m_ring[c->m_tail] = idx;
             c->m_tail++;
-            if (c->m_tail == c->cap_m) c->m_tail = 0U;
+            if (VS_S3RC_UNLIKELY(c->m_tail == c->cap_m)) c->m_tail = 0U;
             c->m_len++;
         } else {
             (void)vs_s3rc_ht_delete(&c->live_ht, c->nodes[idx].key);
@@ -314,23 +372,24 @@ static inline void vs_s3fifo_push_main_idx(vs_s3fifo_cache_t *c, uint32_t idx) {
     c->nodes[idx].in_main = 1U;
     c->m_ring[c->m_tail]  = idx;
     c->m_tail++;
-    if (c->m_tail == c->cap_m) c->m_tail = 0U;
+    if (VS_S3RC_UNLIKELY(c->m_tail == c->cap_m)) c->m_tail = 0U;
     c->m_len++;
 }
 
 static inline void vs_s3fifo_evict_small_one(vs_s3fifo_cache_t *c) {
     uint32_t idx = c->s_ring[c->s_head];
     c->s_head++;
-    if (c->s_head == c->cap_s) c->s_head = 0U;
+    if (VS_S3RC_UNLIKELY(c->s_head == c->cap_s)) c->s_head = 0U;
     c->s_len--;
 
     if (c->nodes[idx].freq > 0U) {
         vs_s3fifo_push_main_idx(c, idx);
     } else {
         uint64_t ev_key = c->nodes[idx].key;
-        (void)vs_s3rc_ht_delete(&c->live_ht, ev_key);
+        uint64_t ev_h   = vs_s3rc_hash64(ev_key);
+        (void)vs_s3rc_ht_delete_h(&c->live_ht, ev_key, ev_h);
         c->evictions++;
-        vs_s3fifo_push_ghost(c, ev_key);
+        vs_s3fifo_push_ghost_h(c, ev_key, ev_h);
         c->free_stack[c->free_top++] = idx;
     }
 }
@@ -338,9 +397,9 @@ static inline void vs_s3fifo_evict_small_one(vs_s3fifo_cache_t *c) {
 static inline vs_s3rc_status_t vs_s3fifo_get(
     vs_s3fifo_cache_t *c, uint64_t key, uint64_t *out_val, int *out_hit
 ) {
-    if (!c || !c->nodes) return VS_S3RC_ERR_NULL;
+    if (VS_S3RC_UNLIKELY(!c || !c->nodes)) return VS_S3RC_ERR_NULL;
     uint32_t idx = 0U;
-    if (vs_s3rc_ht_find(&c->live_ht, key, &idx)) {
+    if (VS_S3RC_LIKELY(vs_s3rc_ht_find(&c->live_ht, key, &idx))) {
         if (c->nodes[idx].freq < 3U) c->nodes[idx].freq++;
         c->hits++;
         if (out_val) *out_val = c->nodes[idx].val;
@@ -354,10 +413,11 @@ static inline vs_s3rc_status_t vs_s3fifo_get(
 static inline vs_s3rc_status_t vs_s3fifo_access(
     vs_s3fifo_cache_t *c, uint64_t key, uint64_t val, uint64_t *out_val, int *out_hit
 ) {
-    if (!c || !c->nodes) return VS_S3RC_ERR_NULL;
+    if (VS_S3RC_UNLIKELY(!c || !c->nodes)) return VS_S3RC_ERR_NULL;
 
+    const uint64_t key_h = vs_s3rc_hash64(key);
     uint32_t idx = 0U;
-    if (vs_s3rc_ht_find(&c->live_ht, key, &idx)) {
+    if (VS_S3RC_LIKELY(vs_s3rc_ht_find_h(&c->live_ht, key, key_h, &idx))) {
         if (c->nodes[idx].freq < 3U) c->nodes[idx].freq++;
         c->hits++;
         if (out_val) *out_val = c->nodes[idx].val;
@@ -369,7 +429,7 @@ static inline vs_s3rc_status_t vs_s3fifo_access(
     if (out_hit) *out_hit = 0;
     if (out_val) *out_val = val;
 
-    if (vs_s3rc_ht_delete(&c->ghost_ht, key)) {
+    if (vs_s3rc_ht_delete_h(&c->ghost_ht, key, key_h)) {
         c->ghost_hits++;
         if (c->m_len == c->cap_m) {
             uint32_t ev = vs_s3fifo_evict_main_one(c);
@@ -380,10 +440,10 @@ static inline vs_s3rc_status_t vs_s3fifo_access(
         c->nodes[nidx].val     = val;
         c->nodes[nidx].freq    = 0U;
         c->nodes[nidx].in_main = 1U;
-        (void)vs_s3rc_ht_insert(&c->live_ht, key, nidx);
+        (void)vs_s3rc_ht_insert_h(&c->live_ht, key, key_h, nidx);
         c->m_ring[c->m_tail] = nidx;
         c->m_tail++;
-        if (c->m_tail == c->cap_m) c->m_tail = 0U;
+        if (VS_S3RC_UNLIKELY(c->m_tail == c->cap_m)) c->m_tail = 0U;
         c->m_len++;
     } else {
         if (c->s_len == c->cap_s) {
@@ -394,10 +454,10 @@ static inline vs_s3rc_status_t vs_s3fifo_access(
         c->nodes[nidx].val     = val;
         c->nodes[nidx].freq    = 0U;
         c->nodes[nidx].in_main = 0U;
-        (void)vs_s3rc_ht_insert(&c->live_ht, key, nidx);
+        (void)vs_s3rc_ht_insert_h(&c->live_ht, key, key_h, nidx);
         c->s_ring[c->s_tail] = nidx;
         c->s_tail++;
-        if (c->s_tail == c->cap_s) c->s_tail = 0U;
+        if (VS_S3RC_UNLIKELY(c->s_tail == c->cap_s)) c->s_tail = 0U;
         c->s_len++;
     }
     return VS_S3RC_OK;
@@ -506,9 +566,10 @@ static inline void vs_lru_push_front(vs_lru_cache_t *c, uint32_t idx) {
 static inline vs_s3rc_status_t vs_lru_access(
     vs_lru_cache_t *c, uint64_t key, uint64_t val, uint64_t *out_val, int *out_hit
 ) {
-    if (!c || !c->nodes) return VS_S3RC_ERR_NULL;
+    if (VS_S3RC_UNLIKELY(!c || !c->nodes)) return VS_S3RC_ERR_NULL;
+    const uint64_t key_h = vs_s3rc_hash64(key);
     uint32_t idx = 0U;
-    if (vs_s3rc_ht_find(&c->live_ht, key, &idx)) {
+    if (VS_S3RC_LIKELY(vs_s3rc_ht_find_h(&c->live_ht, key, key_h, &idx))) {
         if (idx != c->head) {
             vs_lru_unlink(c, idx);
             vs_lru_push_front(c, idx);
@@ -536,7 +597,7 @@ static inline vs_s3rc_status_t vs_lru_access(
 
     c->nodes[nidx].key = key;
     c->nodes[nidx].val = val;
-    (void)vs_s3rc_ht_insert(&c->live_ht, key, nidx);
+    (void)vs_s3rc_ht_insert_h(&c->live_ht, key, key_h, nidx);
     vs_lru_push_front(c, nidx);
     c->len++;
     return VS_S3RC_OK;

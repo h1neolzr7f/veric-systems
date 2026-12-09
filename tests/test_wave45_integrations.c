@@ -134,7 +134,37 @@ static void test_cspq_p0_security_and_trusted(void) {
     free(codes);
     free(dists_safe);
     free(dists_trusted);
-    printf("  [PASS] Egg 3 (vs_cspq.h): K=16 code=255 ASan guard + trusted fast path + stats (%llu/%llu evals)\n",
+
+    /* AVX2 32B/64B boundary fuzz for vs_cspq_validate_codes across lengths & K values */
+    {
+        const size_t lens[] = { 1u, 15u, 16u, 31u, 32u, 33u, 63u, 64u, 65u, 95u, 96u, 127u, 128u, 129u };
+        const size_t ks[]   = { 1u, 16u, 127u, 128u, 129u, 255u, 256u };
+        uint8_t buf[256];
+        for (size_t li = 0u; li < sizeof(lens) / sizeof(lens[0]); ++li) {
+            size_t len = lens[li];
+            for (size_t ki = 0u; ki < sizeof(ks) / sizeof(ks[0]); ++ki) {
+                size_t kv = ks[ki];
+                for (size_t j = 0u; j < len; ++j) buf[j] = (uint8_t)(j % kv);
+                CHECK(vs_cspq_validate_codes(buf, 1u, len, kv) == VS_CSPQ_OK,
+                      "validate_codes accepts valid boundary buffer");
+                if (kv < 256u) {
+                    const size_t bad_pos[3] = { 0u, len / 2u, len - 1u };
+                    for (int bp = 0; bp < 3; ++bp) {
+                        uint8_t saved = buf[bad_pos[bp]];
+                        buf[bad_pos[bp]] = (uint8_t)kv;
+                        CHECK(vs_cspq_validate_codes(buf, 1u, len, kv) == VS_CSPQ_ERR_ARG,
+                              "validate_codes rejects exact K boundary OOB byte");
+                        buf[bad_pos[bp]] = 255u;
+                        CHECK(vs_cspq_validate_codes(buf, 1u, len, kv) == VS_CSPQ_ERR_ARG,
+                              "validate_codes rejects 255 OOB byte");
+                        buf[bad_pos[bp]] = saved;
+                    }
+                }
+            }
+        }
+    }
+
+    printf("  [PASS] Egg 3 (vs_cspq.h): K=16 code=255 ASan guard + AVX2 boundary validate + trusted fast path + stats (%llu/%llu evals)\n",
            (unsigned long long)stats1.total_subspace_evals,
            (unsigned long long)stats1.max_possible_evals);
 }
@@ -594,6 +624,30 @@ static void test_exclip_avx2(void) {
     double prune_pct = 100.0 * (1.0 - (double)total_exclip_evals / (double)total_flat_evals);
     CHECK(total_exclip_evals < total_flat_evals / 2u, "exclip prunes >50% of full L2 evals in 128D low-rank envelope");
 
+    /* Verify auto-dispatch helpers: vs_exclip_should_use(dim), _index, _search_auto */
+    CHECK(vs_exclip_should_use(16u) == 0, "exclip_should_use(16) == 0");
+    CHECK(vs_exclip_should_use(64u) == 1, "exclip_should_use(64) == 1");
+    CHECK(vs_exclip_should_use(128u) == 1, "exclip_should_use(128) == 1");
+    CHECK(vs_exclip_should_use(256u) == 1, "exclip_should_use(256) == 1");
+    CHECK(vs_exclip_should_use(512u) == 0, "exclip_should_use(512) == 0");
+    CHECK(vs_exclip_should_use(768u) == 0, "exclip_should_use(768) == 0");
+    CHECK(vs_exclip_should_use_index(&idx) == 1, "128D low-rank index selects ExCLIP pruning");
+    {
+        vs_exclip_topk_item_t res_auto[10], res_flat[10];
+        uint32_t cnt_auto = 0u, cnt_flat = 0u;
+        vs_exclip_search_stats_t s_auto;
+        memset(&s_auto, 0, sizeof(s_auto));
+        CHECK(vs_exclip_search_auto(&idx, vecs, NPROBE, K, res_auto, &cnt_auto, &s_auto, 0) == VS_EXCLIP_OK,
+              "exclip_search_auto ok");
+        CHECK(vs_exclip_search_flat(&idx, vecs, NPROBE, K, res_flat, &cnt_flat, NULL, 0) == VS_EXCLIP_OK,
+              "exclip_search_flat ok");
+        CHECK(cnt_auto == K && cnt_flat == K, "exclip_search_auto count == K");
+        for (uint32_t k = 0u; k < K; ++k) {
+            CHECK(res_auto[k].id == res_flat[k].id && res_auto[k].dist == res_flat[k].dist,
+                  "exclip_search_auto exact parity with flat");
+        }
+    }
+
     vs_exclip_index_free(&idx);
     free(centroids);
     free(vecs);
@@ -804,6 +858,42 @@ static void test_e8q_midrise_and_fwht_synergy(void) {
             CHECK(out_e_a[i] == out_e_s[i], "exact8 avx2 vs scalar bit-exact");
         }
         free(cp); free(co); free(u0); free(u1);
+    }
+
+    /* Part B2: Bit-exact differential verification of AVX2 vs_e8q_build_midrise_lut */
+    {
+        const size_t L_lut = 16u;
+        const size_t n_lut = L_lut * 16u;
+        float fl0[256], fl1[256];
+        uint8_t ul0[256], ul1[256];
+        for (size_t i = 0u; i < n_lut; ++i) {
+            fl0[i] = rng_gauss_f(&st) * 3.5f;
+            fl1[i] = rng_gauss_f(&st) * 3.5f;
+        }
+        float sc = 0.0f;
+        CHECK(vs_e8q_build_midrise_lut(fl0, fl1, L_lut, ul0, ul1, &sc) == VS_E8Q_MR_OK,
+              "build_midrise_lut ok");
+        float max_abs = 0.0f;
+        for (size_t i = 0u; i < n_lut; ++i) {
+            if (fabsf(fl0[i]) > max_abs) max_abs = fabsf(fl0[i]);
+            if (fabsf(fl1[i]) > max_abs) max_abs = fabsf(fl1[i]);
+        }
+        float ref_sc = max_abs / 127.5f;
+        CHECK(sc == ref_sc, "build_midrise_lut scale bit-exact");
+        for (size_t i = 0u; i < n_lut; ++i) {
+            int r0 = (int)floorf(128.0f + fl0[i] / ref_sc);
+            int r1 = (int)floorf(128.0f + fl1[i] / ref_sc);
+            if (r0 < 0) r0 = 0; else if (r0 > 255) r0 = 255;
+            if (r1 < 0) r1 = 0; else if (r1 > 255) r1 = 255;
+            CHECK(ul0[i] == (uint8_t)r0 && ul1[i] == (uint8_t)r1,
+                  "build_midrise_lut AVX2 matches scalar bit-for-bit");
+        }
+        fl0[13] = (float)NAN;
+        CHECK(vs_e8q_build_midrise_lut(fl0, fl1, L_lut, ul0, ul1, &sc) == VS_E8Q_MR_ERR_NAN,
+              "build_midrise_lut rejects NaN");
+        fl0[13] = (float)INFINITY;
+        CHECK(vs_e8q_build_midrise_lut(fl0, fl1, L_lut, ul0, ul1, &sc) == VS_E8Q_MR_ERR_NAN,
+              "build_midrise_lut rejects Inf");
     }
 
     /* Part C: FWHT + E8Q Mid-Rise Recall@10@100 Boost on Heavy-Tailed 128D & 768D Corpora */
