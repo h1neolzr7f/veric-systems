@@ -279,16 +279,17 @@ static inline int vs_ozaki_crt_reconstruct_i128_ref(
     if (!plan || !residues || !out_val || plan->num_moduli == 0u) {
         return VS_OZAKI_ERR_INVALID_ARG;
     }
-    __extension__ unsigned __int128 acc = 0;
-    __extension__ unsigned __int128 M128 = (unsigned __int128)plan->M;
+    __extension__ typedef unsigned __int128 vs_ozaki_u128_t;
+    vs_ozaki_u128_t acc = 0;
+    vs_ozaki_u128_t M128 = (vs_ozaki_u128_t)plan->M;
     for (size_t j = 0u; j < plan->num_moduli; ++j) {
         uint16_t m = plan->moduli[j];
         uint64_t Mi = plan->M / (uint64_t)m;
         uint16_t inv = vs_ozaki_modinv_u16((uint16_t)(Mi % (uint64_t)m), m);
         uint64_t r = (uint64_t)(residues[j] % m);
-        __extension__ unsigned __int128 term =
-            ((unsigned __int128)r * (unsigned __int128)inv) % (unsigned __int128)m;
-        acc = (acc + term * (unsigned __int128)Mi) % M128;
+        vs_ozaki_u128_t term =
+            ((vs_ozaki_u128_t)r * (vs_ozaki_u128_t)inv) % (vs_ozaki_u128_t)m;
+        acc = (acc + term * (vs_ozaki_u128_t)Mi) % M128;
     }
     uint64_t x = (uint64_t)acc;
     uint64_t half = plan->M >> 1;
@@ -421,6 +422,9 @@ static inline int vs_ozaki_dot_slices_exact(
     }
     uint16_t residues[VS_OZAKI_MAX_MODULI];
     for (size_t j = 0u; j < plan->num_moduli; ++j) {
+        if (k > 0u && (!a_slices[j] || !b_slices[j])) {
+            return VS_OZAKI_ERR_INVALID_ARG;
+        }
         residues[j] = vs_ozaki_dot_mod_slice(a_slices[j], b_slices[j], k, plan->moduli[j]);
     }
     return vs_ozaki_crt_reconstruct(plan, residues, out_dot);

@@ -68,18 +68,21 @@ extern "C" {
 #define VS_MERIT_ERR_OOM          -2
 #define VS_MERIT_ERR_NOT_FOUND    -3
 #define VS_MERIT_ERR_VERSION_WRAP -4
+#define VS_MERIT_ERR_STALE_HANDLE -5
 
 #define VS_MERIT_INVALID_SLOT     0xFFFFFFFFu
+#define VS_MERIT_INVALID_HANDLE   ((uint64_t)0ULL)
 #define VS_MERIT_DEFAULT_MAX_VER  0xFFFFFFFEu
 #define VS_MERIT_REPAIR_MAX_CAND  64u
 
 /* =========================================================================
- * 64-Bit Versioned Edge Word Codec (arXiv:2607.29173 Sec. 4.3)
+ * 64-Bit Versioned Edge Word & Generation-Tagged External Handle Codec
  *   Upper 32 bits: monotonic slot version (odd = live, even = deleted)
  *   Lower 32 bits: physical slot ID
  * ========================================================================= */
 
 typedef uint64_t vs_merit_edge_t;
+typedef uint64_t vs_merit_handle_t;
 
 static inline vs_merit_edge_t vs_merit_edge_pack(uint32_t ver, uint32_t slot) {
     return (((uint64_t)ver) << 32) | (uint64_t)slot;
@@ -91,6 +94,30 @@ static inline uint32_t vs_merit_edge_ver(vs_merit_edge_t edge) {
 
 static inline uint32_t vs_merit_edge_slot(vs_merit_edge_t edge) {
     return (uint32_t)(edge & 0xFFFFFFFFu);
+}
+
+static inline vs_merit_handle_t vs_merit_make_handle(uint32_t slot, uint32_t version) {
+    return (((uint64_t)version) << 32) | (uint64_t)slot;
+}
+
+static inline uint32_t vs_merit_handle_slot(vs_merit_handle_t h) {
+    return (uint32_t)(h & 0xFFFFFFFFu);
+}
+
+static inline uint32_t vs_merit_handle_version(vs_merit_handle_t h) {
+    return (uint32_t)(h >> 32);
+}
+
+static inline int vs_merit_mul_overflow_sz(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int vs_merit_mul3_overflow_sz(size_t a, size_t b, size_t c, size_t *out) {
+    size_t ab = 0u;
+    if (vs_merit_mul_overflow_sz(a, b, &ab)) return 1;
+    return vs_merit_mul_overflow_sz(ab, c, out);
 }
 
 /* =========================================================================
@@ -465,8 +492,27 @@ static inline int vs_merit_init(vs_merit_graph_t *idx, const vs_merit_config_t *
     idx->auto_compact_on_wrap = cfg->auto_compact_on_wrap ? 1 : 0;
     idx->entry_point          = VS_MERIT_INVALID_SLOT;
 
-    idx->vectors       = (float *)malloc((size_t)cap * (size_t)idx->dim * sizeof(float));
-    idx->adj           = (vs_merit_edge_t *)malloc((size_t)cap * (size_t)idx->max_deg * sizeof(vs_merit_edge_t));
+    size_t vec_bytes = 0u, adj_bytes = 0u;
+    size_t u32_bytes = 0u, u64_bytes = 0u;
+    if (vs_merit_mul3_overflow_sz((size_t)cap, (size_t)idx->dim, sizeof(float), &vec_bytes) ||
+        vs_merit_mul3_overflow_sz((size_t)cap, (size_t)idx->max_deg, sizeof(vs_merit_edge_t), &adj_bytes) ||
+        vs_merit_mul_overflow_sz((size_t)cap, sizeof(uint32_t), &u32_bytes) ||
+        vs_merit_mul_overflow_sz((size_t)cap, sizeof(uint64_t), &u64_bytes)) {
+        vs_merit_free(idx);
+        return VS_MERIT_ERR_OOM;
+    }
+    (void)u32_bytes;
+    (void)u64_bytes;
+
+    uint32_t init_beam = idx->ef_construction > 64u ? idx->ef_construction : 64u;
+    if (init_beam > 0x3FFFFFFFu / 4u || idx->max_deg > 0x3FFFFFFFu / 4u) {
+        vs_merit_free(idx);
+        return VS_MERIT_ERR_OOM;
+    }
+    uint32_t init_cand = init_beam * 4u + idx->max_deg * 2u;
+
+    idx->vectors       = (float *)malloc(vec_bytes);
+    idx->adj           = (vs_merit_edge_t *)malloc(adj_bytes);
     idx->deg           = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));
     idx->version       = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));
     idx->live          = (uint8_t *)calloc((size_t)cap, sizeof(uint8_t));
@@ -480,8 +526,6 @@ static inline int vs_merit_init(vs_merit_graph_t *idx, const vs_merit_config_t *
         return VS_MERIT_ERR_OOM;
     }
 
-    uint32_t init_beam = idx->ef_construction > 64u ? idx->ef_construction : 64u;
-    uint32_t init_cand = init_beam * 4u + idx->max_deg * 2u;
     if (vs_merit_ensure_scratch(idx, init_beam, init_cand) != VS_MERIT_OK) {
         vs_merit_free(idx);
         return VS_MERIT_ERR_OOM;
@@ -495,8 +539,19 @@ static inline int vs_merit_grow_capacity(vs_merit_graph_t *idx) {
     uint32_t old_cap = idx->capacity;
     uint32_t new_cap = old_cap * 2u;
 
-    float           *n_vec = (float *)malloc((size_t)new_cap * (size_t)idx->dim * sizeof(float));
-    vs_merit_edge_t *n_adj = (vs_merit_edge_t *)malloc((size_t)new_cap * (size_t)idx->max_deg * sizeof(vs_merit_edge_t));
+    size_t vec_bytes = 0u, adj_bytes = 0u;
+    size_t u32_bytes = 0u, u64_bytes = 0u;
+    if (vs_merit_mul3_overflow_sz((size_t)new_cap, (size_t)idx->dim, sizeof(float), &vec_bytes) ||
+        vs_merit_mul3_overflow_sz((size_t)new_cap, (size_t)idx->max_deg, sizeof(vs_merit_edge_t), &adj_bytes) ||
+        vs_merit_mul_overflow_sz((size_t)new_cap, sizeof(uint32_t), &u32_bytes) ||
+        vs_merit_mul_overflow_sz((size_t)new_cap, sizeof(uint64_t), &u64_bytes)) {
+        return VS_MERIT_ERR_OOM;
+    }
+    (void)u32_bytes;
+    (void)u64_bytes;
+
+    float           *n_vec = (float *)malloc(vec_bytes);
+    vs_merit_edge_t *n_adj = (vs_merit_edge_t *)malloc(adj_bytes);
     uint32_t        *n_deg = (uint32_t *)calloc((size_t)new_cap, sizeof(uint32_t));
     uint32_t        *n_ver = (uint32_t *)calloc((size_t)new_cap, sizeof(uint32_t));
     uint8_t         *n_liv = (uint8_t *)calloc((size_t)new_cap, sizeof(uint8_t));
@@ -1401,6 +1456,33 @@ static inline uint32_t vs_merit_live_count(const vs_merit_graph_t *idx) {
 
 static inline int vs_merit_is_slot_live(const vs_merit_graph_t *idx, uint32_t slot) {
     return idx && (slot < idx->allocated_slots) && (idx->live[slot] != 0u);
+}
+
+/* Return generation-tagged 64-bit external handle for a live slot, or VS_MERIT_INVALID_HANDLE. */
+static inline vs_merit_handle_t vs_merit_slot_handle(const vs_merit_graph_t *idx, uint32_t slot) {
+    if (!vs_merit_is_slot_live(idx, slot)) return VS_MERIT_INVALID_HANDLE;
+    return vs_merit_make_handle(slot, idx->version[slot]);
+}
+
+/* Check whether a 64-bit generation-tagged handle currently refers to a live slot of the exact same generation. */
+static inline int vs_merit_is_handle_live(const vs_merit_graph_t *idx, vs_merit_handle_t h) {
+    if (!idx || h == VS_MERIT_INVALID_HANDLE) return 0;
+    uint32_t slot = vs_merit_handle_slot(h);
+    uint32_t ver  = vs_merit_handle_version(h);
+    return (slot < idx->allocated_slots) && (idx->live[slot] != 0u) && (idx->version[slot] == ver);
+}
+
+/* Generation-safe deletion: rejects stale, already-deleted, or slot-reused handles
+ * with VS_MERIT_ERR_STALE_HANDLE instead of deleting a newer occupant of the same slot. */
+static inline int vs_merit_delete_handle(vs_merit_graph_t *idx, vs_merit_handle_t h) {
+    if (!idx) return VS_MERIT_ERR_ARG;
+    if (h == VS_MERIT_INVALID_HANDLE) return VS_MERIT_ERR_STALE_HANDLE;
+    uint32_t slot = vs_merit_handle_slot(h);
+    uint32_t ver  = vs_merit_handle_version(h);
+    if (slot >= idx->allocated_slots || !idx->live[slot] || idx->version[slot] != ver) {
+        return VS_MERIT_ERR_STALE_HANDLE;
+    }
+    return vs_merit_delete(idx, slot);
 }
 
 static inline uint64_t vs_merit_total_live_edges(const vs_merit_graph_t *idx) {

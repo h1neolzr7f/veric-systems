@@ -120,6 +120,13 @@ typedef struct {
     float *half_norms_sq;
 } vs_cspq_codebook_t;
 
+typedef struct {
+    uint64_t total_subspace_evals;      /* Exact LUT lookups actually performed */
+    uint64_t max_possible_evals;        /* N * M */
+    uint64_t vectors_pruned_early;      /* Vectors terminated before subspace M */
+    uint64_t heap_updates;              /* Number of Top-k heap replacements */
+} vs_cspq_adc_stats_t;
+
 static inline void vs_cspq_free(vs_cspq_codebook_t *cb) {
     if (!cb) return;
     free(cb->sub_offsets);
@@ -716,11 +723,27 @@ static inline int vs_cspq_build_lut(
  *     guaranteed to be evaluated completely with ZERO false negatives!
  * ========================================================================= */
 
-/* Canonical 4-subspace pairwise-block ADC distance accumulation.
- * Used uniformly across scalar, batch, and top-k (Phase 1, Phase 2, tail) so
- * identical PQ codes ALWAYS produce bit-identical float distances with zero
- * floating-point reassociation tie-break drift. */
-static inline float vs_cspq_adc_dist_exact(
+/* Bounds check preventing heap-buffer-overflow when K < 256 and caller passes
+ * untrusted codes with code[j] >= K. Zero overhead for the common K == 256 case. */
+static inline int vs_cspq_validate_codes(
+    const uint8_t *codes,
+    size_t N,
+    size_t M,
+    size_t K
+) {
+    if (K == 0u || K > VS_CSPQ_MAX_K) return VS_CSPQ_ERR_ARG;
+    if (N > 0u && M > ((size_t)-1) / N) return VS_CSPQ_ERR_ARG;
+    if (N > 0u && M > 0u && !codes) return VS_CSPQ_ERR_ARG;
+    if (K >= 256u) return VS_CSPQ_OK;
+    size_t total = N * M;
+    for (size_t idx = 0u; idx < total; ++idx) {
+        if ((size_t)codes[idx] >= K) return VS_CSPQ_ERR_ARG;
+    }
+    return VS_CSPQ_OK;
+}
+
+/* Trusted fast path (caller guarantees every code[j] < K, e.g. after validating once on load). */
+static inline float vs_cspq_adc_dist_exact_trusted(
     const uint8_t *c,
     size_t M,
     size_t K,
@@ -739,7 +762,26 @@ static inline float vs_cspq_adc_dist_exact(
     return sum;
 }
 
-static inline int vs_cspq_adc_scan_batch_scalar(
+/* Canonical 4-subspace pairwise-block ADC distance accumulation.
+ * Validates code bounds when K < 256 (returns NAN on OOB code or NULL arg). */
+static inline float vs_cspq_adc_dist_exact(
+    const uint8_t *c,
+    size_t M,
+    size_t K,
+    const float *lut
+) {
+    if (K == 0u || K > VS_CSPQ_MAX_K || !lut || (M > 0u && !c)) {
+        return (float)NAN;
+    }
+    if (K < 256u) {
+        for (size_t j = 0u; j < M; ++j) {
+            if ((size_t)c[j] >= K) return (float)NAN;
+        }
+    }
+    return vs_cspq_adc_dist_exact_trusted(c, M, K, lut);
+}
+
+static inline int vs_cspq_adc_scan_batch_scalar_trusted(
     const uint8_t *codes,
     size_t N,
     size_t M,
@@ -755,7 +797,7 @@ static inline int vs_cspq_adc_scan_batch_scalar(
     int use_early = (threshold >= 0.0f && isfinite(threshold));
     if (!use_early) {
         for (size_t i = 0u; i < N; ++i) {
-            out_dists[i] = vs_cspq_adc_dist_exact(codes + i * M, M, K, lut);
+            out_dists[i] = vs_cspq_adc_dist_exact_trusted(codes + i * M, M, K, lut);
         }
     } else {
         for (size_t i = 0u; i < N; ++i) {
@@ -782,7 +824,24 @@ static inline int vs_cspq_adc_scan_batch_scalar(
     return VS_CSPQ_OK;
 }
 
-static inline int vs_cspq_adc_scan_batch(
+static inline int vs_cspq_adc_scan_batch_scalar(
+    const uint8_t *codes,
+    size_t N,
+    size_t M,
+    size_t K,
+    const float *lut,
+    float threshold,
+    float *out_dists
+) {
+    if (M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut) return VS_CSPQ_ERR_ARG;
+    if (N == 0u) return VS_CSPQ_OK;
+    if (!codes || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (vs_cspq_validate_codes(codes, N, M, K) != VS_CSPQ_OK) return VS_CSPQ_ERR_ARG;
+    return vs_cspq_adc_scan_batch_scalar_trusted(codes, N, M, K, lut, threshold, out_dists);
+}
+
+/* Trusted zero-overhead batch ADC scan (caller validated codes once via vs_cspq_validate_codes). */
+static inline int vs_cspq_adc_scan_batch_trusted(
     const uint8_t *codes,
     size_t N,
     size_t M,
@@ -835,7 +894,7 @@ static inline int vs_cspq_adc_scan_batch(
             out_dists[i + 3u] = s3;
         }
         for (const uint8_t *c_tail = codes + i * M; i < N; ++i, c_tail += M) {
-            out_dists[i] = vs_cspq_adc_dist_exact(c_tail, M, K, lut);
+            out_dists[i] = vs_cspq_adc_dist_exact_trusted(c_tail, M, K, lut);
         }
         return VS_CSPQ_OK;
     }
@@ -913,8 +972,24 @@ static inline int vs_cspq_adc_scan_batch(
         return VS_CSPQ_OK;
     }
 #else
-    return vs_cspq_adc_scan_batch_scalar(codes, N, M, K, lut, threshold, out_dists);
+    return vs_cspq_adc_scan_batch_scalar_trusted(codes, N, M, K, lut, threshold, out_dists);
 #endif
+}
+
+static inline int vs_cspq_adc_scan_batch(
+    const uint8_t *codes,
+    size_t N,
+    size_t M,
+    size_t K,
+    const float *lut,
+    float threshold,
+    float *out_dists
+) {
+    if (M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut) return VS_CSPQ_ERR_ARG;
+    if (N == 0u) return VS_CSPQ_OK;
+    if (!codes || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (vs_cspq_validate_codes(codes, N, M, K) != VS_CSPQ_OK) return VS_CSPQ_ERR_ARG;
+    return vs_cspq_adc_scan_batch_trusted(codes, N, M, K, lut, threshold, out_dists);
 }
 
 /* =========================================================================
@@ -948,11 +1023,10 @@ static inline void vs_cspq_heap_sift_down(
 }
 
 /*
- * Exact top-k nearest neighbor search over PQ codes using dynamic partial-sum
- * lower-bound early termination. Outputs `min(topk, N)` results sorted ascending
- * by `(dist, idx)`.
+ * Trusted fast path for exact top-k nearest neighbor search over pre-validated PQ codes
+ * (caller validated once on load via vs_cspq_validate_codes). Zero K < 256 overhead.
  */
-static inline int vs_cspq_adc_topk(
+static inline int vs_cspq_adc_topk_trusted(
     const uint8_t *codes,
     size_t N,
     size_t M,
@@ -978,7 +1052,7 @@ static inline int vs_cspq_adc_topk(
      * (bit-identical parenthesization to Phase 2 & tail to prevent tie-break drift) */
     size_t i = 0u;
     for (; i < k_eff; ++i) {
-        float sum = vs_cspq_adc_dist_exact(codes + i * M, M, K, lut);
+        float sum = vs_cspq_adc_dist_exact_trusted(codes + i * M, M, K, lut);
         size_t pos = heap_sz++;
         out_dists[pos]   = sum;
         out_indices[pos] = i;
@@ -1128,6 +1202,158 @@ static inline int vs_cspq_adc_topk(
 
     if (out_count) *out_count = heap_sz;
     return VS_CSPQ_OK;
+}
+
+/*
+ * Bounds-checked exact top-k nearest neighbor search over PQ codes using dynamic
+ * partial-sum lower-bound early termination. Validates code bounds when K < 256.
+ */
+static inline int vs_cspq_adc_topk(
+    const uint8_t *codes,
+    size_t N,
+    size_t M,
+    size_t K,
+    const float *lut,
+    size_t topk,
+    size_t *out_indices,
+    float *out_dists,
+    size_t *out_count
+) {
+    if (M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut) return VS_CSPQ_ERR_ARG;
+    if (topk == 0u || N == 0u) {
+        if (out_count) *out_count = 0u;
+        return VS_CSPQ_OK;
+    }
+    if (!codes || !out_indices || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (vs_cspq_validate_codes(codes, N, M, K) != VS_CSPQ_OK) return VS_CSPQ_ERR_ARG;
+    return vs_cspq_adc_topk_trusted(codes, N, M, K, lut, topk, out_indices, out_dists, out_count);
+}
+
+/*
+ * Trusted instrumented sibling of `vs_cspq_adc_topk_trusted` recording exact
+ * subspace evaluations and early-exit counts (zero K < 256 re-validation cost).
+ */
+static inline int vs_cspq_adc_topk_with_stats_trusted(
+    const uint8_t *codes,
+    size_t N,
+    size_t M,
+    size_t K,
+    const float *lut,
+    size_t topk,
+    size_t *out_indices,
+    float *out_dists,
+    size_t *out_count,
+    vs_cspq_adc_stats_t *stats
+) {
+    if (stats) memset(stats, 0, sizeof(*stats));
+    if (M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut) return VS_CSPQ_ERR_ARG;
+    if (topk == 0u || N == 0u) {
+        if (out_count) *out_count = 0u;
+        return VS_CSPQ_OK;
+    }
+    if (!codes || !out_indices || !out_dists) return VS_CSPQ_ERR_ARG;
+
+    size_t k_eff     = (topk < N) ? topk : N;
+    size_t heap_sz   = 0u;
+    uint64_t evals   = 0u;
+    uint64_t pruned  = 0u;
+    uint64_t updates = 0u;
+
+    size_t i = 0u;
+    for (; i < k_eff; ++i) {
+        float sum = vs_cspq_adc_dist_exact_trusted(codes + i * M, M, K, lut);
+        evals += (uint64_t)M;
+        size_t pos = heap_sz++;
+        out_dists[pos]   = sum;
+        out_indices[pos] = i;
+        while (pos > 0u) {
+            size_t parent = (pos - 1u) >> 1;
+            if (out_dists[parent] > out_dists[pos] ||
+                (out_dists[parent] == out_dists[pos] && out_indices[parent] >= out_indices[pos])) {
+                break;
+            }
+            float td = out_dists[parent]; out_dists[parent] = out_dists[pos]; out_dists[pos] = td;
+            size_t ti = out_indices[parent]; out_indices[parent] = out_indices[pos]; out_indices[pos] = ti;
+            pos = parent;
+        }
+    }
+    float thr = out_dists[0];
+
+    for (; i < N; ++i) {
+        const uint8_t *c = codes + i * M;
+        float sum = 0.0f;
+        const float *lp = lut;
+        size_t m = 0u;
+        int did_prune = 0;
+        for (; m + 3u < M; m += 4u, lp += 4u * K) {
+            sum += (lp[c[m]] + lp[K + c[m + 1u]]) +
+                   (lp[2u * K + c[m + 2u]] + lp[3u * K + c[m + 3u]]);
+            evals += 4u;
+            if (sum > thr) {
+                if (m + 4u < M) did_prune = 1;
+                goto done_vec_stats;
+            }
+        }
+        for (; m < M; ++m, lp += K) {
+            sum += lp[c[m]];
+            evals += 1u;
+            if (sum > thr) {
+                if (m + 1u < M) did_prune = 1;
+                goto done_vec_stats;
+            }
+        }
+        if (sum < thr) {
+            out_dists[0]   = sum;
+            out_indices[0] = i;
+            vs_cspq_heap_sift_down(out_indices, out_dists, heap_sz, 0u);
+            thr = out_dists[0];
+            updates++;
+        }
+    done_vec_stats:
+        if (did_prune) pruned++;
+    }
+
+    for (size_t end = heap_sz; end > 1u; --end) {
+        float td = out_dists[0]; out_dists[0] = out_dists[end - 1u]; out_dists[end - 1u] = td;
+        size_t ti = out_indices[0]; out_indices[0] = out_indices[end - 1u]; out_indices[end - 1u] = ti;
+        vs_cspq_heap_sift_down(out_indices, out_dists, end - 1u, 0u);
+    }
+
+    if (out_count) *out_count = heap_sz;
+    if (stats) {
+        stats->total_subspace_evals = evals;
+        stats->max_possible_evals   = (uint64_t)N * (uint64_t)M;
+        stats->vectors_pruned_early = pruned;
+        stats->heap_updates         = updates;
+    }
+    return VS_CSPQ_OK;
+}
+
+/*
+ * Bounds-checked instrumented sibling of `vs_cspq_adc_topk`.
+ */
+static inline int vs_cspq_adc_topk_with_stats(
+    const uint8_t *codes,
+    size_t N,
+    size_t M,
+    size_t K,
+    const float *lut,
+    size_t topk,
+    size_t *out_indices,
+    float *out_dists,
+    size_t *out_count,
+    vs_cspq_adc_stats_t *stats
+) {
+    if (stats) memset(stats, 0, sizeof(*stats));
+    if (M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut) return VS_CSPQ_ERR_ARG;
+    if (topk == 0u || N == 0u) {
+        if (out_count) *out_count = 0u;
+        return VS_CSPQ_OK;
+    }
+    if (!codes || !out_indices || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (vs_cspq_validate_codes(codes, N, M, K) != VS_CSPQ_OK) return VS_CSPQ_ERR_ARG;
+    return vs_cspq_adc_topk_with_stats_trusted(
+        codes, N, M, K, lut, topk, out_indices, out_dists, out_count, stats);
 }
 
 #ifdef __cplusplus

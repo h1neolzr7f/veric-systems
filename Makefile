@@ -25,6 +25,8 @@ test-portable: $(BUILD_DIR)
 	./$(BUILD_DIR)/test_crouting_portable
 	$(CC) $(CFLAGS) tests/test_veriroute_audit.c $(LDFLAGS) -o $(BUILD_DIR)/test_veriroute_audit_portable
 	./$(BUILD_DIR)/test_veriroute_audit_portable
+	$(CC) $(CFLAGS) -pedantic tests/test_wave45_integrations.c $(LDFLAGS) -o $(BUILD_DIR)/test_wave45_portable
+	./$(BUILD_DIR)/test_wave45_portable
 
 test-simd: $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_simd
@@ -37,6 +39,8 @@ test-simd: $(BUILD_DIR)
 	./$(BUILD_DIR)/test_crouting_simd
 	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_veriroute_audit.c $(LDFLAGS) -o $(BUILD_DIR)/test_veriroute_audit_simd
 	./$(BUILD_DIR)/test_veriroute_audit_simd
+	$(CC) $(CFLAGS) -pedantic $(SIMDFLAGS) tests/test_wave45_integrations.c $(LDFLAGS) -o $(BUILD_DIR)/test_wave45_simd
+	./$(BUILD_DIR)/test_wave45_simd
 
 test-asan: $(BUILD_DIR)
 	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_asan
@@ -55,6 +59,10 @@ test-asan: $(BUILD_DIR)
 	./$(BUILD_DIR)/test_veriroute_audit_asan
 	$(CC) $(ASANFLAGS) tests/test_veriroute_audit.c $(LDFLAGS) -o $(BUILD_DIR)/test_veriroute_audit_asan_portable
 	./$(BUILD_DIR)/test_veriroute_audit_asan_portable
+	$(CC) $(ASANFLAGS) -fsanitize=float-divide-by-zero,float-cast-overflow $(SIMDFLAGS) tests/test_wave45_integrations.c $(LDFLAGS) -o $(BUILD_DIR)/test_wave45_asan
+	./$(BUILD_DIR)/test_wave45_asan
+	$(CC) $(ASANFLAGS) -fsanitize=float-divide-by-zero,float-cast-overflow tests/test_wave45_integrations.c $(LDFLAGS) -o $(BUILD_DIR)/test_wave45_asan_portable
+	./$(BUILD_DIR)/test_wave45_asan_portable
 
 test: test-portable test-simd test-asan
 
