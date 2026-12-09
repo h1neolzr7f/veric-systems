@@ -378,6 +378,48 @@ static void test_tie_breaking(void) {
         CHECK(c_scal[i] == 5u);
     }
     vs_cspq_free(&cb);
+
+    /* P1 regression: identical PQ codes across Phase 1, Phase 2, and tail of vs_cspq_adc_topk
+     * MUST NOT suffer FP32 reassociation tie-break reversal (must return lowest indices [0, 1]). */
+    {
+        const size_t N_eq = 8u, M_eq = 16u, K_eq = 4u;
+        uint8_t codes_eq[8 * 16];
+        memset(codes_eq, 0, sizeof(codes_eq));
+        float lut_eq[16 * 4];
+        memset(lut_eq, 0, sizeof(lut_eq));
+        /* Non-associative IEEE-754 float32 summands:
+         * Sequential (((1.0f + 5e-8f) + 5e-8f) + 5e-8f) == 1.0f (each 5e-8f < ULP(1)/2 rounds away!),
+         * whereas pairwise ((1.0f + 5e-8f) + (5e-8f + 5e-8f)) == 1.0f + 1e-7f > 1.0f!
+         * Also reverse order: 5e-8f first, 1.0f later makes sequential > pairwise! */
+        lut_eq[0u * K_eq + 0u] = 1.0f;
+        for (size_t m = 1u; m < M_eq; ++m) {
+            lut_eq[m * K_eq + 0u] = 5.0e-8f;
+        }
+        size_t idxs[2] = {99u, 99u};
+        float  dists[2] = {0.0f, 0.0f};
+        size_t cnt = 0u;
+        CHECK(vs_cspq_adc_topk(codes_eq, N_eq, M_eq, K_eq, lut_eq, 2u, idxs, dists, &cnt) == VS_CSPQ_OK);
+        CHECK(cnt == 2u);
+        CHECK(idxs[0] == 0u && idxs[1] == 1u);
+        CHECK(dists[0] == dists[1]);
+
+        /* Reverse order: small values first, 1.0f at subspace 15 (where old sequential > pairwise!) */
+        for (size_t m = 0u; m < M_eq; ++m) lut_eq[m * K_eq + 0u] = 5.0e-8f;
+        lut_eq[15u * K_eq + 0u] = 1.0f;
+        CHECK(vs_cspq_adc_topk(codes_eq, N_eq, M_eq, K_eq, lut_eq, 2u, idxs, dists, &cnt) == VS_CSPQ_OK);
+        CHECK(cnt == 2u);
+        CHECK(idxs[0] == 0u && idxs[1] == 1u);
+        CHECK(dists[0] == dists[1]);
+
+        /* Also verify bit-exact parity across scan_batch (AVX2/unrolled) and scan_batch_scalar */
+        float d_b[8], d_s[8];
+        CHECK(vs_cspq_adc_scan_batch(codes_eq, N_eq, M_eq, K_eq, lut_eq, VS_CSPQ_NO_EARLY_EXIT, d_b) == VS_CSPQ_OK);
+        CHECK(vs_cspq_adc_scan_batch_scalar(codes_eq, N_eq, M_eq, K_eq, lut_eq, VS_CSPQ_NO_EARLY_EXIT, d_s) == VS_CSPQ_OK);
+        for (size_t i = 0u; i < N_eq; ++i) {
+            CHECK(d_b[i] == d_s[i]);
+            CHECK(d_b[i] == dists[0]);
+        }
+    }
 }
 
 /* =========================================================================

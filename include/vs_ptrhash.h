@@ -303,17 +303,27 @@ static inline int vs_ptrhash_build(vs_ptrhash_t *ph, const uint64_t *keys, size_
     ph->n = (uint64_t)n;
     if (n <= 1u) return 0;
 
-    /* Choose parameters: α <= 0.85 per part, λ ≈ 3.0 keys/bucket, power-of-two slots_per_part. */
-    uint64_t target_slots = (uint64_t)((double)n / 0.80) + 16u;
-    uint64_t num_parts = (n > 8192u) ? (uint64_t)(n / 4096u) : 1u;
+    /* Choose tight parameters: pick power-of-two slots_per_part first, then compute
+     * num_parts = ceil(target_slots / spp) so actual load stays ~0.82-0.88 (NOT 0.50!),
+     * and size buckets_per_part from actual keys/part (~3.0 keys/bucket -> ~2.7 bits/key pilots). */
+    uint64_t target_slots = (uint64_t)((double)n / 0.85) + 16u;
     uint64_t spp = 16u;
-    while (spp * num_parts < target_slots) spp <<= 1u;
-    /* Ensure per-part capacity has plenty of headroom against random part imbalance */
-    while (num_parts > 1u && (double)n / (double)(spp * num_parts) > 0.78) {
-        spp <<= 1u;
+    if (n <= 4096u) {
+        while (spp < target_slots) spp <<= 1u;
+    } else if (n <= 65536u) {
+        spp = 4096u;
+    } else {
+        spp = 8192u;
+    }
+    uint64_t num_parts = (target_slots + spp - 1u) / spp;
+    if (num_parts < 1u) num_parts = 1u;
+    /* Keep per-part headroom against random part imbalance (<= 0.86 global load) */
+    while (num_parts > 1u && (double)n / (double)(spp * num_parts) > 0.86) {
+        num_parts++;
     }
 
-    uint64_t bpp = (spp / 3u) + 8u;
+    uint64_t keys_per_part = (n + num_parts - 1u) / num_parts;
+    uint64_t bpp = (keys_per_part / 3u) + 8u;
     if (bpp < 8u) bpp = 8u;
 
     ph->num_parts = num_parts;

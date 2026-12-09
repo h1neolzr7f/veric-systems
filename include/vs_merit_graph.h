@@ -380,12 +380,22 @@ static inline uint32_t vs_merit_compact_node(vs_merit_graph_t *idx, uint32_t slo
  * Guarantees that after return, ZERO edges anywhere in the graph point to any
  * deleted slot or outdated version, making version reset unconditionally ABA-safe. */
 static inline uint64_t vs_merit_compact_all(vs_merit_graph_t *idx) {
+    if (!idx) return 0u;
     uint64_t total_scrubbed = 0u;
     for (uint32_t s = 0u; s < idx->allocated_slots; ++s) {
         if (idx->live[s]) {
             total_scrubbed += (uint64_t)vs_merit_compact_node(idx, s);
         } else {
             idx->deg[s] = 0u;
+        }
+    }
+    /* After scrubbing all live nodes, ZERO edges in the graph can reference any
+     * dead slot. Resetting dead slots' version counters to 0 (even/deleted) is
+     * unconditionally ABA-safe and unblocks manual recovery under
+     * auto_compact_on_wrap == 0. */
+    for (uint32_t s = 0u; s < idx->allocated_slots; ++s) {
+        if (!idx->live[s]) {
+            idx->version[s] = 0u;
         }
     }
     idx->total_compactions += 1u;
@@ -433,7 +443,9 @@ static inline int vs_merit_init(vs_merit_graph_t *idx, const vs_merit_config_t *
     memset(idx, 0, sizeof(*idx));
     uint32_t cap = cfg->initial_capacity ? cfg->initial_capacity : 1024u;
     uint32_t max_ver = cfg->max_version ? cfg->max_version : VS_MERIT_DEFAULT_MAX_VER;
-    if (max_ver < 2u) return VS_MERIT_ERR_ARG;
+    /* Reject max_ver >= 0xFFFFFFFFu so odd live version <= 0xFFFFFFFDu and
+     * delete bump (old_ver + 1u) <= 0xFFFFFFFEu NEVER wraps uint32_t to 0u! */
+    if (max_ver < 2u || max_ver > VS_MERIT_DEFAULT_MAX_VER) return VS_MERIT_ERR_ARG;
 
     idx->dim                  = cfg->dim;
     idx->capacity             = cap;

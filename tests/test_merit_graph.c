@@ -111,6 +111,17 @@ static void test_codec_lifecycle_and_wrap_guard(void) {
     bad.alpha = (float)NAN;
     CHECK(vs_merit_init(&g, &bad) == VS_MERIT_ERR_ARG, "reject NaN alpha");
 
+    /* P0 #8 regression: reject max_version == 0xFFFFFFFFu so delete (old_ver + 1u)
+     * can NEVER wrap uint32_t to 0u and cause ABA collision! */
+    bad = vs_merit_default_config(4u, 16u);
+    bad.max_version = 0xFFFFFFFFu;
+    CHECK(vs_merit_init(&g, &bad) == VS_MERIT_ERR_ARG, "reject max_version == 0xFFFFFFFFu");
+    bad.max_version = 1u;
+    CHECK(vs_merit_init(&g, &bad) == VS_MERIT_ERR_ARG, "reject max_version < 2");
+    bad.max_version = 0xFFFFFFFEu;
+    CHECK(vs_merit_init(&g, &bad) == VS_MERIT_OK, "accept max_version == 0xFFFFFFFEu");
+    vs_merit_free(&g);
+
     /* 2c. Strict version-wrap error mode (auto_compact_on_wrap = 0) */
     vs_merit_config_t cfg = vs_merit_default_config(4u, 8u);
     cfg.max_deg = 4u;
@@ -148,6 +159,25 @@ static void test_codec_lifecycle_and_wrap_guard(void) {
     CHECK(vs_merit_insert(&g, 203u, v1, &s_re) == VS_MERIT_ERR_VERSION_WRAP,
           "strict wrap guard refuses ABA wrap");
     CHECK(g.total_wraps_guarded == 1u, "wrap guard counter incremented");
+
+    /* P1 regression: manual vs_merit_compact_all() under auto_compact_on_wrap=0 MUST
+     * scrub stale edges AND reset dead-slot versions so subsequent inserts are unblocked! */
+    g.adj[(size_t)s0 * g.max_deg + 0u] = old_edge;
+    g.deg[s0] = 1u;
+    uint64_t scrubbed_manual = vs_merit_compact_all(&g);
+    CHECK(scrubbed_manual >= 1u, "manual compact_all scrubbed planted stale gen-1 edge");
+    CHECK(g.version[s1] == 0u, "manual compact_all reset dead slot version to 0 (even)");
+    CHECK(vs_merit_insert(&g, 203u, v1, &s_re) == VS_MERIT_OK,
+          "manual compact_all cleanly unblocks auto_compact_on_wrap=0 insert");
+    CHECK(s_re == s1 && g.version[s1] == 1u, "reused slot starts fresh at version 1 after manual compact_all");
+
+    /* Advance s1 back to version ceiling 6 to also test auto_compact_on_wrap = 1 path */
+    CHECK(vs_merit_delete(&g, s1) == VS_MERIT_OK, "delete s1 (ver=2)");
+    CHECK(vs_merit_insert(&g, 2031u, v1, &s_re) == VS_MERIT_OK, "reuse s1 (ver=3)");
+    CHECK(vs_merit_delete(&g, s1) == VS_MERIT_OK, "delete s1 (ver=4)");
+    CHECK(vs_merit_insert(&g, 2032u, v1, &s_re) == VS_MERIT_OK, "reuse s1 (ver=5)");
+    CHECK(vs_merit_delete(&g, s1) == VS_MERIT_OK, "delete s1 (ver=6 == max_version)");
+    CHECK(g.version[s1] == 6u, "version reached ceiling 6 again");
 
     /* Now enable auto_compact_on_wrap: plant an explicit stale gen-1 edge on s0,
      * trigger auto-compaction on reuse, and verify ZERO stale edges survive! */

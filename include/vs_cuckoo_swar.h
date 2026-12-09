@@ -211,7 +211,14 @@ static inline int vs_cuckoo_contains(const vs_cuckoo_filter_t *cf, uint64_t key)
     return vs_cuckoo_swar_zero_mask16(win2 ^ exp2) != 0ULL;
 }
 
+typedef struct {
+    size_t   slot;
+    uint16_t prev_val;
+} vs_ck_undo_t;
+
 /* Insert `key` with bounded cuckoo random walk (default max_kicks = 500).
+ * Atomic on failure: rolls back all evicted slots in exact reverse order if the
+ * eviction walk exceeds `max_kicks`, guaranteeing ZERO lost existing items.
  * Returns 0 on success, -1 if table is full (eviction walk exceeded budget). */
 static inline int vs_cuckoo_insert(vs_cuckoo_filter_t *cf, uint64_t key, size_t max_kicks) {
     if (max_kicks == 0u) max_kicks = 500u;
@@ -238,6 +245,14 @@ static inline int vs_cuckoo_insert(vs_cuckoo_filter_t *cf, uint64_t key, size_t 
         return 0;
     }
 
+    /* Allocate compact rollback trail (zero malloc for standard max_kicks <= 512). */
+    vs_ck_undo_t stack_undo[512];
+    vs_ck_undo_t *undo = stack_undo;
+    if (max_kicks > 512u) {
+        undo = (vs_ck_undo_t *)malloc(max_kicks * sizeof(vs_ck_undo_t));
+        if (!undo) return -1;
+    }
+
     /* Bounded random eviction walk using keyless alternate-window reconstruction. */
     cf->rng_state = cf->rng_state * 6364136223846793005ULL + 1442695040888963407ULL;
     uint8_t cur_choice = (uint8_t)((cf->rng_state >> 63) & 1u);
@@ -249,6 +264,10 @@ static inline int vs_cuckoo_insert(vs_cuckoo_filter_t *cf, uint64_t key, size_t 
         uint8_t victim_off = (uint8_t)((cf->rng_state >> 60) & 3u);
         size_t victim_slot = (cur_w + victim_off) % cf->num_windows;
         uint16_t evicted = cf->slots[victim_slot];
+
+        /* Record prior slot value before overwriting for atomic reverse rollback */
+        undo[kick].slot = victim_slot;
+        undo[kick].prev_val = evicted;
 
         /* Place current item into victim_slot */
         vs_ck_set_slot(cf, victim_slot, vs_ck_pack_entry(cur_choice, victim_off, cur_fp));
@@ -270,6 +289,7 @@ static inline int vs_cuckoo_insert(vs_cuckoo_filter_t *cf, uint64_t key, size_t 
             size_t empty_slot = (alt_w + empty_off) % cf->num_windows;
             vs_ck_set_slot(cf, empty_slot, vs_ck_pack_entry(alt_choice, empty_off, ev_fp));
             cf->count++;
+            if (undo != stack_undo) free(undo);
             return 0;
         }
 
@@ -278,6 +298,12 @@ static inline int vs_cuckoo_insert(vs_cuckoo_filter_t *cf, uint64_t key, size_t 
         cur_fp = ev_fp;
     }
 
+    /* Eviction budget exhausted: roll back every overwritten slot in strict reverse order
+     * so the filter state and 3-slot cyclic mirror are bit-for-bit restored. */
+    for (size_t r = max_kicks; r > 0u; --r) {
+        vs_ck_set_slot(cf, undo[r - 1u].slot, undo[r - 1u].prev_val);
+    }
+    if (undo != stack_undo) free(undo);
     return -1;
 }
 

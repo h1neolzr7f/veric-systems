@@ -155,13 +155,21 @@ static inline int vs_paired_birank16_build(vs_paired_birank16_t *br,
         return -1;
     }
 
-    /* Copy bits into 496-bit blocks (zero-padded beyond num_bits). */
-    for (uint64_t pos = 0; pos < num_bits; ++pos) {
-        if ((src_bits[pos >> 3] >> (pos & 7u)) & 1u) {
-            size_t b = (size_t)(pos / VS_BIRANK_BLOCK_BITS);
-            uint32_t off = (uint32_t)(pos % VS_BIRANK_BLOCK_BITS);
-            br->blocks[b].bits[off >> 3] |= (uint8_t)(1u << (off & 7u));
-        }
+    /* Copy bits into 496-bit (62-byte) blocks via whole-byte memcpy (zero per-bit division!). */
+    uint64_t total_full_bytes = num_bits >> 3;
+    uint32_t rem_bits = (uint32_t)(num_bits & 7u);
+    size_t full_blocks = (size_t)(total_full_bytes / VS_BIRANK_BLOCK_BYTES);
+    size_t rem_bytes = (size_t)(total_full_bytes % VS_BIRANK_BLOCK_BYTES);
+    for (size_t b = 0u; b < full_blocks; ++b) {
+        memcpy(br->blocks[b].bits, src_bits + b * VS_BIRANK_BLOCK_BYTES, VS_BIRANK_BLOCK_BYTES);
+    }
+    if (rem_bytes > 0u) {
+        memcpy(br->blocks[full_blocks].bits, src_bits + full_blocks * VS_BIRANK_BLOCK_BYTES, rem_bytes);
+    }
+    if (rem_bits > 0u) {
+        uint8_t tail_mask = (uint8_t)((1u << rem_bits) - 1u);
+        br->blocks[full_blocks].bits[rem_bytes] =
+            (uint8_t)(src_bits[full_blocks * VS_BIRANK_BLOCK_BYTES + rem_bytes] & tail_mask);
     }
 
     /* Precompute cumulative prefix rank at start of each block and midpoint of each superblock. */

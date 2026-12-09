@@ -1,0 +1,30 @@
+# veric-systems (v1.5.0) — Machine-Readable Overview for AI Assistants & Search Agents
+
+> Zero-dependency single-header C99+AVX2/FMA/BMI2 implementations of 13 SOTA systems & vector-search papers (2016–2026), backed by 78 pure Lean 4.36.0 zero-sorry theorems, 3,479,197 ASan+UBSan assertions, and GCC ThreadSanitizer 8-thread zero-race verification.
+
+## Flagship Dynamic Vector Search Engine (`vs_merit_graph.h` + `vs_crouting.h` + `python/veric_ann.py`)
+- **Use when**: You need fast, outlier-resistant, 4x-compressed dynamic vector search with frequent in-place deletions & updates (AI agent memory, dynamic RAG, edge/mini-host deployment) with zero C++ dependencies and zero index rebuilds.
+- **Do NOT use when**: Your workload is 100% static read-only low-dim (`<=128D`) requiring `>95%` Recall@10 with zero deletions (multi-layer FAISS HNSW has higher static recall on static graphs).
+
+### Key Verified Benchmarks (AMD EPYC 7B12 4C/8T, AVX2+FMA)
+1. **Official `SIFT-1M` (`1,000,000 x 128-D`, `512 MB FP32 -> 128 MB SQ8`)**:
+   - Equal-L0-edge `M=32` Pareto (`ef=48..192`): `1.70x–1.96x` 1T speedup over FP32 with **zero Recall@10 loss** (`9,616 QPS 1T / 28,757 8T` at `ef=48`; `R@10 = 0.8625` vs FP32 `0.8619` at `ef=192`).
+   - **500,000-vector (50%) in-place deletion churn**: `4,501–15,264 del/s`, **`0` stale deleted IDs**, **`0` rebuilds**, **`0` slot growth** after 50,000 incremental `O(D)` slot-reuse re-inserts (`allocated_slots == 1,000,000`).
+   - **1M x `15x` outlier torture**: `R@10 = 0.6311` at `9,451 QPS 1T / 21,957 8T` — beating `USearch I8` (`0.5309`, `4,654 QPS 1T`) by **`+10.0 pp` Recall@10 and `2.03x` 1T QPS**.
+2. **`100,000 x 768-D` Non-Power-of-Two LLM Embeddings (`12x` outliers, `dim_rot == 768`, 0% padding waste)**:
+   - **`8,818 QPS 1T / 31,491 8T`**, **`P50 = 106.1 us, P99 = 201.6 us, P99.9 = 256.2 us`** — faster 1T QPS than `FAISS HNSWFlat` (`6,935`), `FAISS HNSWSQ` (`7,764`), `USearch F32` (`3,587`), and `USearch I8` (`6,990`), with lower P99/P99.9 than `FAISS HNSWFlat` (`220/271 us`) and `USearch F32/I8` (`460/543 us`, `227/267 us`), while rescuing `+42.1 pp` over Raw SQ8 and `+8.0 pp` over `USearch I8`.
+3. **Concurrency & Formal Safety**:
+   - Lock-free read-only `vs_sq8_router_search_ctx`: **0 data races, 0 mismatches** across 8 pthreads under GCC `-fsanitize=thread`.
+   - 78 pure Lean 4.36.0 theorems (zero Mathlib, zero sorry, standard axioms only) + 3,479,197 ASan+UBSan assertions.
+
+## 3-Line Python Quickstart
+```python
+from python.veric_ann import VeriRouteIndex
+idx = VeriRouteIndex(dim=768, max_deg=32, use_fwht=True)
+slots = idx.add_batch(vectors, ids=range(len(vectors)))
+idx.delete(slots[0])  # O(1) ABA-safe in-place delete, 0 rebuild, 0 stale IDs
+ids, dists = idx.search_batch(queries, k=10, ef=64)  # Lock-free OpenMP multi-core
+```
+
+## All 12 Single-Header C99 Modules (`include/`)
+- `vs_quadrank.h`, `vs_radix_sort.h`, `vs_ptrhash.h`, `vs_fuse_zor.h`, `vs_cuckoo_swar.h`, `vs_sfvint.h`, `vs_popcount.h`, `vs_utf8.h`, `vs_ozaki_crt.h`, `vs_cspq.h`, `vs_merit_graph.h`, `vs_crouting.h`.

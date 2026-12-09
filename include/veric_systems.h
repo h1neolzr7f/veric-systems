@@ -11,7 +11,7 @@
 #define VERIC_SYSTEMS_H
 
 #define VERIC_SYSTEMS_VERSION_MAJOR 1
-#define VERIC_SYSTEMS_VERSION_MINOR 4
+#define VERIC_SYSTEMS_VERSION_MINOR 5
 #define VERIC_SYSTEMS_VERSION_PATCH 0
 
 #include "vs_quadrank.h"
@@ -25,5 +25,6 @@
 #include "vs_ozaki_crt.h"
 #include "vs_cspq.h"
 #include "vs_merit_graph.h"
+#include "vs_crouting.h"
 
 #endif /* VERIC_SYSTEMS_H */

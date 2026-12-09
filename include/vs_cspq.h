@@ -716,6 +716,29 @@ static inline int vs_cspq_build_lut(
  *     guaranteed to be evaluated completely with ZERO false negatives!
  * ========================================================================= */
 
+/* Canonical 4-subspace pairwise-block ADC distance accumulation.
+ * Used uniformly across scalar, batch, and top-k (Phase 1, Phase 2, tail) so
+ * identical PQ codes ALWAYS produce bit-identical float distances with zero
+ * floating-point reassociation tie-break drift. */
+static inline float vs_cspq_adc_dist_exact(
+    const uint8_t *c,
+    size_t M,
+    size_t K,
+    const float *lut
+) {
+    float sum = 0.0f;
+    const float *lp = lut;
+    size_t m = 0u;
+    for (; m + 3u < M; m += 4u, lp += 4u * K) {
+        sum += (lp[c[m]] + lp[K + c[m + 1u]]) +
+               (lp[2u * K + c[m + 2u]] + lp[3u * K + c[m + 3u]]);
+    }
+    for (; m < M; ++m, lp += K) {
+        sum += lp[c[m]];
+    }
+    return sum;
+}
+
 static inline int vs_cspq_adc_scan_batch_scalar(
     const uint8_t *codes,
     size_t N,
@@ -732,13 +755,7 @@ static inline int vs_cspq_adc_scan_batch_scalar(
     int use_early = (threshold >= 0.0f && isfinite(threshold));
     if (!use_early) {
         for (size_t i = 0u; i < N; ++i) {
-            const uint8_t *c = codes + i * M;
-            float sum = 0.0f;
-            const float *lp = lut;
-            for (size_t m = 0u; m < M; ++m, lp += K) {
-                sum += lp[c[m]];
-            }
-            out_dists[i] = sum;
+            out_dists[i] = vs_cspq_adc_dist_exact(codes + i * M, M, K, lut);
         }
     } else {
         for (size_t i = 0u; i < N; ++i) {
@@ -747,7 +764,8 @@ static inline int vs_cspq_adc_scan_batch_scalar(
             const float *lp = lut;
             size_t m = 0u;
             for (; m + 3u < M; m += 4u, lp += 4u * K) {
-                sum += lp[c[m]] + lp[K + c[m + 1u]] + lp[2u * K + c[m + 2u]] + lp[3u * K + c[m + 3u]];
+                sum += (lp[c[m]] + lp[K + c[m + 1u]]) +
+                       (lp[2u * K + c[m + 2u]] + lp[3u * K + c[m + 3u]]);
                 if (sum > threshold) {
                     out_dists[i] = sum;
                     goto next_vec_scalar;
@@ -782,8 +800,9 @@ static inline int vs_cspq_adc_scan_batch(
         /* 4-vector x 4-subspace L1-resident unrolled scan: hides L1 load latency
          * cleanly across 4 independent accumulation chains (faster than AVX2
          * gather on Skylake/KabyLake/Zen for byte-indexed L1 LUTs). */
+        size_t n4 = N & ~(size_t)3u;
         size_t i = 0u;
-        for (; i + 3u < N; i += 4u) {
+        for (; i < n4; i += 4u) {
             const uint8_t *c0 = codes + (i + 0u) * M;
             const uint8_t *c1 = codes + (i + 1u) * M;
             const uint8_t *c2 = codes + (i + 2u) * M;
@@ -815,12 +834,8 @@ static inline int vs_cspq_adc_scan_batch(
             out_dists[i + 2u] = s2;
             out_dists[i + 3u] = s3;
         }
-        for (; i < N; ++i) {
-            const uint8_t *c = codes + i * M;
-            float sum = 0.0f;
-            const float *lp = lut;
-            for (size_t m = 0u; m < M; ++m, lp += K) sum += lp[c[m]];
-            out_dists[i] = sum;
+        for (const uint8_t *c_tail = codes + i * M; i < N; ++i, c_tail += M) {
+            out_dists[i] = vs_cspq_adc_dist_exact(c_tail, M, K, lut);
         }
         return VS_CSPQ_OK;
     }
@@ -959,13 +974,11 @@ static inline int vs_cspq_adc_topk(
     size_t heap_sz = 0u;
     float thr = (float)INFINITY;
 
-    /* Phase 1: Fill initial k_eff heap entries */
+    /* Phase 1: Fill initial k_eff heap entries using canonical 4-way block sum
+     * (bit-identical parenthesization to Phase 2 & tail to prevent tie-break drift) */
     size_t i = 0u;
     for (; i < k_eff; ++i) {
-        const uint8_t *c = codes + i * M;
-        float sum = 0.0f;
-        const float *lp = lut;
-        for (size_t m = 0u; m < M; ++m, lp += K) sum += lp[c[m]];
+        float sum = vs_cspq_adc_dist_exact(codes + i * M, M, K, lut);
         size_t pos = heap_sz++;
         out_dists[pos]   = sum;
         out_indices[pos] = i;

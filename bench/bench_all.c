@@ -691,5 +691,64 @@ int main(void) {
         free(ctrs); free(vecs); free(qrys); free(slots);
     }
 
+    /* 12. 4-Way Batched AVX2 SQ8 + Zero-Pad Block-128 FWHT Router (8k x 512-D, 16MB FP32) */
+    {
+        const uint32_t N = 8000u, D = 512u, NQ = 200u;
+        float *vecs = (float *)malloc((size_t)N * D * sizeof(float));
+        float *qrys = (float *)malloc((size_t)NQ * D * sizeof(float));
+        for (size_t i = 0u; i < (size_t)N * D; ++i) {
+            vecs[i] = ((float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFu) - 32768)) / 16384.0f;
+        }
+        for (size_t i = 0u; i < (size_t)NQ * D; ++i) {
+            qrys[i] = ((float)((int32_t)((bench_rng(&rng) >> 40) & 0xFFFFu) - 32768)) / 16384.0f;
+        }
+        /* Inject 10x realistic LLM outlier channel on dim 0 to exercise FWHT rotation */
+        for (uint32_t i = 0u; i < N; ++i) vecs[(size_t)i * D] *= 10.0f;
+        for (uint32_t q = 0u; q < NQ; ++q) qrys[(size_t)q * D] *= 10.0f;
+
+        vs_merit_config_t cfg = vs_merit_default_config(D, N + 16u);
+        cfg.max_deg = 24u;
+        cfg.ef_construction = 48u;
+        cfg.ef_delete = 24u;
+        cfg.alpha = 1.2f;
+
+        vs_merit_graph_t g;
+        vs_merit_init(&g, &cfg);
+        for (uint32_t i = 0u; i < N; ++i) {
+            vs_merit_insert(&g, (uint64_t)(i + 1u), vecs + (size_t)i * D, NULL);
+        }
+
+        vs_sq8_router_t sr;
+        vs_sq8_router_init_rotated(&sr, &g, 32u, 0x20261209ULL);
+        vs_sq8_router_sync(&sr, &g);
+
+        vs_merit_result_t res[10];
+        uint32_t cnt = 0u;
+        double t0 = now_sec();
+        for (uint32_t q = 0u; q < NQ; ++q) {
+            vs_merit_search(&g, qrys + (size_t)q * D, 10u, 64u, res, &cnt);
+            if (cnt > 0u) g_sink ^= res[0].ext_id;
+        }
+        double dt_fp32 = now_sec() - t0;
+
+        t0 = now_sec();
+        for (uint32_t q = 0u; q < NQ; ++q) {
+            vs_sq8_router_search(&sr, &g, qrys + (size_t)q * D, 10u, 64u, res, &cnt, NULL);
+            if (cnt > 0u) g_sink ^= res[0].ext_id;
+        }
+        double dt_sq8 = now_sec() - t0;
+
+        printf("%-28s | %6.2f k QPS       | %6.2f k QPS (F32)| %7.2fx\n",
+               "12. FWHT 4x-SQ8 (8kx512-D)",
+               (double)NQ / dt_sq8 / 1e3,
+               (double)NQ / dt_fp32 / 1e3,
+               dt_fp32 / dt_sq8);
+
+        vs_sq8_router_free(&sr);
+        vs_merit_free(&g);
+        free(vecs);
+        free(qrys);
+    }
+
     return 0;
 }

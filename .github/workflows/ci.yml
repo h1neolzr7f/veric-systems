@@ -36,5 +36,7 @@ jobs:
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
           echo "$HOME/.elan/bin" >> $GITHUB_PATH
 
-      - name: Verify VeriCSystemsCore.lean (zero sorry, zero warnings)
-        run: lean lean/VeriCSystemsCore.lean
+      - name: Verify Lean 4.36 Proofs (zero sorry, zero warnings)
+        run: |
+          lean lean/VeriCSystemsCore.lean
+          lean lean/CRoutingSQ8Genes.lean

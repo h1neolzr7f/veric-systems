@@ -1139,7 +1139,79 @@ static void test_ozaki_crt_differential(void) {
         CHECK(vs_ozaki_dot_f64_exact(&big_v, &two, 1u, &r_zero) == VS_OZAKI_ERR_OVERFLOW);
     }
 
-    printf("  [PASS] Kernel 9 (Ozaki-II INT8 CRT + Exact FP64 Dot + Universal 8B SWAR): 2,200+ CRT trials, exact FP64 cancel & 65,536 SWAR pairs exact.\n");
+    /* P1 regression: Ozaki plan with moduli > 127 (all_le_127 == 0) must reject
+     * LUT-based reduce/slice APIs with VS_OZAKI_ERR_RANGE_EXCEEDED instead of reading zero LUTs */
+    {
+        const uint16_t big_mods[3] = {131u, 137u, 139u};
+        vs_ozaki_plan_t big_plan;
+        CHECK(vs_ozaki_plan_init(&big_plan, big_mods, 3u) == VS_OZAKI_OK);
+        CHECK(big_plan.all_le_127 == 0);
+
+        int8_t  va[8] = {10, -20, 30, -40, 50, -60, 70, -80};
+        int8_t  vb[8] = {3, 5, -7, 11, -13, 17, -19, 23};
+        uint8_t ua[3][8];
+        int8_t  sb[3][8];
+        memset(ua, 0xAA, sizeof(ua));
+        memset(sb, 0x55, sizeof(sb));
+        CHECK(vs_ozaki_reduce_mod_u8(&big_plan, 0u, va, ua[0], 8u) == VS_OZAKI_ERR_RANGE_EXCEEDED);
+        CHECK(vs_ozaki_reduce_mod_s8(&big_plan, 0u, vb, sb[0], 8u) == VS_OZAKI_ERR_RANGE_EXCEEDED);
+        const uint8_t *ca[3] = {ua[0], ua[1], ua[2]};
+        const int8_t  *cb[3] = {sb[0], sb[1], sb[2]};
+        int64_t out_s = 0;
+        CHECK(vs_ozaki_dot_slices_exact(&big_plan, ca, cb, 8u, 127u, 127u, &out_s) == VS_OZAKI_ERR_RANGE_EXCEEDED);
+
+        /* Direct INT8 exact path handles >127 moduli cleanly via chunked fallback */
+        int64_t out_dir = 0, ref_dir = 0;
+        for (size_t i = 0u; i < 8u; ++i) ref_dir += (int64_t)va[i] * (int64_t)vb[i];
+        CHECK(vs_ozaki_dot_i8_exact(&big_plan, va, vb, 8u, 127u, 127u, &out_dir) == VS_OZAKI_OK);
+        CHECK(out_dir == ref_dir);
+    }
+
+    printf("  [PASS] Kernel 9 (Ozaki-II INT8 CRT + Exact FP64 Dot + Universal 8B SWAR + >127 LUT Guard): passed.\n");
+}
+
+static void test_cuckoo_atomic_rollback_on_failed_insert(void) {
+    /* P0 #7 regression: failed vs_cuckoo_insert MUST atomically restore EVERY slot & mirror
+     * so ZERO existing items are lost (both stack undo <=512 and heap undo >512). */
+    const size_t caps[2]  = {16u, 32u};
+    const size_t kicks[2] = {64u, 600u}; /* tests stack_undo[512] AND heap malloc path */
+    for (size_t tc = 0u; tc < 2u; ++tc) {
+        size_t cap = caps[tc];
+        size_t max_k = kicks[tc];
+        vs_cuckoo_filter_t cf;
+        CHECK(vs_cuckoo_init(&cf, cap, 0xC0FFEE1234ULL + tc) == 0);
+
+        uint64_t inserted[64];
+        size_t n_ins = 0u;
+        size_t fail_hits = 0u;
+        uint16_t *snap = (uint16_t *)malloc((cap + 3u) * sizeof(uint16_t));
+        CHECK(snap != NULL);
+
+        for (uint64_t k = 1ULL; k <= 500ULL && fail_hits < 12u; ++k) {
+            memcpy(snap, cf.slots, (cap + 3u) * sizeof(uint16_t));
+            size_t count_before = cf.count;
+            int rc = vs_cuckoo_insert(&cf, k, max_k);
+            if (rc == 0) {
+                CHECK(cf.count == count_before + 1u);
+                if (n_ins < 64u) inserted[n_ins++] = k;
+            } else {
+                fail_hits++;
+                CHECK(cf.count == count_before);
+                /* Exact bit-for-bit restoration of all slots AND 3-slot cyclic mirror */
+                CHECK(memcmp(snap, cf.slots, (cap + 3u) * sizeof(uint16_t)) == 0);
+                /* ZERO lost items among all previously inserted keys */
+                size_t lost = 0u;
+                for (size_t j = 0u; j < n_ins; ++j) {
+                    if (!vs_cuckoo_contains(&cf, inserted[j])) lost++;
+                }
+                CHECK(lost == 0u);
+            }
+        }
+        CHECK(fail_hits >= 1u);
+        free(snap);
+        vs_cuckoo_free(&cf);
+    }
+    printf("  [PASS] P0 #7 regression (Cuckoo atomic rollback on failed eviction: 0 lost items, exact slot+mirror restore).\n");
 }
 
 int main(void) {
@@ -1163,6 +1235,7 @@ int main(void) {
     test_ptrhash_differential();
     test_fuse_zor_differential();
     test_cuckoo_swar_differential();
+    test_cuckoo_atomic_rollback_on_failed_insert();
     test_sfvint_differential();
     test_popcount_differential();
     test_utf8_differential();

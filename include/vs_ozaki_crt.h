@@ -301,32 +301,48 @@ static inline int vs_ozaki_crt_reconstruct_i128_ref(
  * Modular Residue Slice Preparation & AVX2 / Portable INT8 Dot Accumulation
  * ========================================================================= */
 
-/* Reduce an INT8 vector into unsigned residues [0, m_j - 1] for modulus index `mod_idx`. */
-static inline void vs_ozaki_reduce_mod_u8(
+/* Reduce an INT8 vector into unsigned residues [0, m_j - 1] for modulus index `mod_idx`.
+ * Requires `plan->all_le_127 != 0` (LUTs are only populated for moduli <= 127). */
+static inline int vs_ozaki_reduce_mod_u8(
     const vs_ozaki_plan_t *plan,
     size_t mod_idx,
     const int8_t *src,
     uint8_t *dst,
     size_t k
 ) {
+    if (!plan || mod_idx >= plan->num_moduli || (k > 0u && (!src || !dst))) {
+        return VS_OZAKI_ERR_INVALID_ARG;
+    }
+    if (!plan->all_le_127 || plan->moduli[mod_idx] > 127u) {
+        return VS_OZAKI_ERR_RANGE_EXCEEDED;
+    }
     const uint8_t *lut = plan->u8_lut[mod_idx];
     for (size_t i = 0u; i < k; ++i) {
         dst[i] = lut[(uint8_t)src[i]];
     }
+    return VS_OZAKI_OK;
 }
 
-/* Reduce an INT8 vector into centered signed residues [-m_j/2, +m_j/2] for modulus index `mod_idx`. */
-static inline void vs_ozaki_reduce_mod_s8(
+/* Reduce an INT8 vector into centered signed residues [-m_j/2, +m_j/2] for modulus index `mod_idx`.
+ * Requires `plan->all_le_127 != 0` (LUTs are only populated for moduli <= 127). */
+static inline int vs_ozaki_reduce_mod_s8(
     const vs_ozaki_plan_t *plan,
     size_t mod_idx,
     const int8_t *src,
     int8_t *dst,
     size_t k
 ) {
+    if (!plan || mod_idx >= plan->num_moduli || (k > 0u && (!src || !dst))) {
+        return VS_OZAKI_ERR_INVALID_ARG;
+    }
+    if (!plan->all_le_127 || plan->moduli[mod_idx] > 127u) {
+        return VS_OZAKI_ERR_RANGE_EXCEEDED;
+    }
     const int8_t *lut = plan->s8_lut[mod_idx];
     for (size_t i = 0u; i < k; ++i) {
         dst[i] = lut[(uint8_t)src[i]];
     }
+    return VS_OZAKI_OK;
 }
 
 /* Exact modular dot product `(sum_{i<k} a_u8[i] * b_s8[i]) mod m` for `2 <= m <= 127`.
@@ -396,6 +412,9 @@ static inline int vs_ozaki_dot_slices_exact(
 ) {
     if (!plan || !a_slices || !b_slices || !out_dot) {
         return VS_OZAKI_ERR_INVALID_ARG;
+    }
+    if (!plan->all_le_127) {
+        return VS_OZAKI_ERR_RANGE_EXCEEDED;
     }
     if ((uint64_t)k > vs_ozaki_kmax(plan->M, (uint64_t)max_abs_a, (uint64_t)max_abs_b)) {
         return VS_OZAKI_ERR_OVERFLOW;

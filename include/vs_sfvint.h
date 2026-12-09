@@ -233,8 +233,13 @@ static inline uint64_t vs_sfvint_make_mask(uint8_t start, uint8_t len) {
 
 static inline const vs_sfvint_case_t *vs_sfvint_get_lut6(void) {
     static vs_sfvint_case_t lut[64];
-    static int initialized = 0;
-    if (!initialized) {
+    static int state = 0; /* 0 = uninit, 1 = initializing, 2 = ready */
+#if defined(__GNUC__) || defined(__clang__)
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) {
+        return lut;
+    }
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         for (uint32_t mval = 0u; mval < 64u; ++mval) {
             vs_sfvint_case_t entry;
             memset(&entry, 0, sizeof(entry));
@@ -256,9 +261,40 @@ static inline const vs_sfvint_case_t *vs_sfvint_get_lut6(void) {
             }
             lut[mval] = entry;
         }
-        initialized = 1;
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
+            /* spin until initializing thread publishes LUT with release semantics */
+        }
     }
     return lut;
+#else
+    if (!state) {
+        for (uint32_t mval = 0u; mval < 64u; ++mval) {
+            vs_sfvint_case_t entry;
+            memset(&entry, 0, sizeof(entry));
+            uint8_t seg_start = 0u;
+            for (uint8_t b = 0u; b < 6u; ++b) {
+                if (((mval >> b) & 1u) == 0u) {
+                    uint8_t seg_len = (uint8_t)(b - seg_start + 1u);
+                    uint8_t idx = entry.num_complete++;
+                    entry.start[idx] = seg_start;
+                    entry.len[idx] = seg_len;
+                    entry.mask[idx] = vs_sfvint_make_mask(seg_start, seg_len);
+                    seg_start = (uint8_t)(b + 1u);
+                }
+            }
+            if (seg_start < 6u) {
+                entry.tail_start = seg_start;
+                entry.tail_len = (uint8_t)(6u - seg_start);
+                entry.tail_mask = vs_sfvint_make_mask(seg_start, entry.tail_len);
+            }
+            lut[mval] = entry;
+        }
+        state = 2;
+    }
+    return lut;
+#endif
 }
 
 /* Decode up to `max_out` uint64_t LEB128 varints from `src[0..len)` using SFVInt 6-byte

@@ -2,3 +2,7 @@ build/
 *.o
 *.olean
 .DS_Store
+
+*.so
+__pycache__/
+*.pyc
