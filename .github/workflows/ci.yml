@@ -33,8 +33,10 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude build/test_cpp17.cpp -lm -o build/test_cpp17
           ./build/test_cpp17
 
-      - name: Python 3-Line Wrapper Smoke Test (VeriRouteIndex)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 python/veric_ann.py
+      - name: Python 3-Line Wrapper & -O FFI Safety Test (VeriRouteIndex)
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 python/veric_ann.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -O python/veric_ann.py
 
       - name: Benchmark Smoke Run
         run: make bench

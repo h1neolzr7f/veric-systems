@@ -51,25 +51,64 @@ typedef struct {
 /* =========================================================================
  * Track B Breakthrough: AVX2 SQ8 Symmetric Dot-Product 2-Stage Pre-Filter
  * (Overcomes CRouting's fixed-angle recall collapse & per-edge overhead!)
- *   - 4x smaller memory bandwidth per neighbor (int8[dim] vs float[dim])
- *   - ZERO per-edge memory, ZERO sync needed on MERIT edge updates
- *   - Lean Gene 5 (`norm_dot_l2_sq_exact` & `sq8_filter_exact_soundness`)
- *   - Exact FP32 re-rank ONLY for candidates passing SQ8 filter (~5%-15%)!
+ *   - 4x smaller traversal working-set bandwidth per neighbor (uint8[dim] vs float[dim]);
+ *     note: full FP32 vectors remain resident in `vs_merit_graph_t` when exact FP32
+ *     top-R reranking is enabled (total RAM = FP32 + SQ8 + graph), unless pure SQ8-only
+ *     mode (`rerank_k = VS_SQ8_NO_RERANK`) or external/disk-backed rerank is used.
+ *   - ZERO per-edge memory, ZERO edge-cache sync needed on MERIT edge updates
+ *   - Lean-verified int32 non-overflow bound: enforced strictly at `dim_pad <= VS_SQ8_MAX_DIM_PAD` (32768)
+ *   - CONCURRENCY CONTRACT: `vs_sq8_router_search_ctx` is lock-free for concurrent READERS
+ *     on a quiescent (immutable) index (verified 0 data races under 8-thread GCC TSan).
+ *     Mutating calls (`vs_merit_insert`, `vs_merit_delete`, `vs_sq8_router_sync`,
+ *     `vs_sq8_router_update_slot`, `vs_merit_compact_all`) MUST NOT run concurrently with readers.
  * ========================================================================= */
+
+#define VS_SQ8_MAX_DIM_PAD 32768u
+#define VS_SQ8_NO_RERANK   UINT32_MAX
 
 typedef struct {
     uint32_t dim;
-    uint32_t dim_pad;    /* Padded up to multiple of 32 for branchless AVX2 */
-    uint32_t dim_rot;    /* Power-of-2 rotated dim (>= dim) when use_fwht=1 */
+    uint32_t dim_pad;    /* Padded up to multiple of 32 for branchless AVX2 (<= 32768) */
+    uint32_t dim_rot;    /* Zero-pad Block-128 or Power-of-2 rotated dim when use_fwht=1 */
     uint32_t capacity;
     uint8_t *codes;      /* [capacity * dim_pad] global u8 codes in [0, 255]*/
     float   *fwht_signs; /* [dim_rot] +/-1 random orthogonal sign flips     */
     float    glo;        /* Global lower bound (3.5-sigma robust range)     */
     float    inv_scale;  /* 255.0f / (ghi - glo)                            */
-    uint32_t rerank_k;   /* Final exact FP32 re-rank budget (0 -> max(4k,48))*/
+    uint32_t rerank_k;   /* 0 -> max(4k,48); VS_SQ8_NO_RERANK -> pure SQ8   */
     uint64_t rot_seed;   /* Seed preserved across dynamic resize/sync       */
-    uint8_t  use_fwht;   /* 1 = ExRaBitQ-style FWHT orthogonal rotation     */
+    uint64_t encoded_coords;    /* Total coordinates encoded since last sync */
+    uint64_t saturated_coords;  /* Coordinates clamped to 0 or 255 (drift telemetry) */
+    uint64_t nonfinite_skipped; /* Non-finite (NaN/Inf) coordinates skipped in sync  */
+    uint8_t  use_fwht;   /* 1 = Block-128 / Pow2 FWHT orthogonal rotation   */
 } vs_sq8_router_t;
+
+typedef struct {
+    uint64_t fp32_vectors_bytes;   /* FP32 vectors resident in vs_merit_graph_t */
+    uint64_t sq8_codes_bytes;      /* Quantized u8 code table + FWHT signs      */
+    uint64_t graph_adj_meta_bytes; /* Adjacency, deg, versions, live, ids, free */
+    uint64_t total_resident_bytes; /* Sum of all resident index allocations     */
+} vs_sq8_memory_stats_t;
+
+static inline vs_sq8_memory_stats_t vs_sq8_router_memory_stats(const vs_sq8_router_t *sr,
+                                                               const vs_merit_graph_t *idx) {
+    vs_sq8_memory_stats_t m;
+    memset(&m, 0, sizeof(m));
+    if (!sr || !idx) return m;
+    m.fp32_vectors_bytes = (uint64_t)idx->capacity * (uint64_t)idx->dim * sizeof(float);
+    m.sq8_codes_bytes = (uint64_t)sr->capacity * (uint64_t)sr->dim_pad * sizeof(uint8_t)
+        + (sr->fwht_signs ? (uint64_t)sr->dim_rot * sizeof(float) : 0ULL);
+    m.graph_adj_meta_bytes =
+        (uint64_t)idx->capacity * (uint64_t)idx->max_deg * sizeof(vs_merit_edge_t) +
+        (uint64_t)idx->capacity * (sizeof(uint32_t) * 3u + sizeof(uint64_t) + sizeof(uint8_t));
+    m.total_resident_bytes = m.fp32_vectors_bytes + m.sq8_codes_bytes + m.graph_adj_meta_bytes;
+    return m;
+}
+
+static inline double vs_sq8_router_saturation_ratio(const vs_sq8_router_t *sr) {
+    if (!sr || sr->encoded_coords == 0ULL) return 0.0;
+    return (double)sr->saturated_coords / (double)sr->encoded_coords;
+}
 
 /* Next power of two >= n (minimum 32 for AVX2 alignment) */
 static inline uint32_t vs_sq8_next_pow2(uint32_t n) {
@@ -128,8 +167,11 @@ static inline void vs_sq8_fwht_rotate(const float *v,
                                       float *out) {
     /* Fast zero-padding path when dim_rot is NOT a single power of 2 (e.g. 768, 896, 1536) */
     if ((dim_rot & (dim_rot - 1u)) != 0u && (dim_rot & 127u) == 0u) {
-        /* Pass 1: random signs + disjoint 128-blocks */
-        for (uint32_t i = 0u; i < dim; ++i) out[i] = v[i] * signs[i];
+        /* Pass 1: sanitize non-finite coords, apply random signs + disjoint 128-blocks */
+        for (uint32_t i = 0u; i < dim; ++i) {
+            float xi = isfinite(v[i]) ? v[i] : 0.0f;
+            out[i] = xi * signs[i];
+        }
         for (uint32_t i = dim; i < dim_rot; ++i) out[i] = 0.0f;
         for (uint32_t b = 0u; b < dim_rot; b += 128u) {
             vs_sq8_fwht_inplace_pow2(out + b, 128u);
@@ -146,7 +188,10 @@ static inline void vs_sq8_fwht_rotate(const float *v,
         return;
     }
 
-    for (uint32_t i = 0u; i < dim; ++i) out[i] = v[i] * signs[i];
+    for (uint32_t i = 0u; i < dim; ++i) {
+        float xi = isfinite(v[i]) ? v[i] : 0.0f;
+        out[i] = xi * signs[i];
+    }
     for (uint32_t i = dim; i < dim_rot; ++i) out[i] = 0.0f;
     vs_sq8_fwht_inplace_pow2(out, dim_rot);
 }
@@ -246,24 +291,37 @@ static inline void vs_sq8_l2sq_u8_4x(const uint8_t *c0,
 #endif
 }
 
+static inline uint64_t vs_sq8_encode_u8_counted(const float *v,
+                                                uint32_t dim,
+                                                uint32_t dim_pad,
+                                                float glo,
+                                                float inv_scale,
+                                                uint8_t *out_code) {
+    uint64_t sat = 0ULL;
+    for (uint32_t i = 0u; i < dim; ++i) {
+        float q = (v[i] - glo) * inv_scale + 0.5f;
+        /* Clamp in float BEFORE int cast to avoid UBSan float-cast-overflow & handle NaN/Inf. */
+        if (!(q > 0.0f)) {
+            out_code[i] = 0u;
+            ++sat;
+        } else if (q >= 255.0f) {
+            out_code[i] = 255u;
+            ++sat;
+        } else {
+            out_code[i] = (uint8_t)(int)q;
+        }
+    }
+    for (uint32_t i = dim; i < dim_pad; ++i) out_code[i] = 0u;
+    return sat;
+}
+
 static inline void vs_sq8_encode_u8(const float *v,
                                     uint32_t dim,
                                     uint32_t dim_pad,
                                     float glo,
                                     float inv_scale,
                                     uint8_t *out_code) {
-    for (uint32_t i = 0u; i < dim; ++i) {
-        float q = (v[i] - glo) * inv_scale + 0.5f;
-        /* Clamp in float BEFORE int cast to avoid UBSan float-cast-overflow & handle NaN/Inf. */
-        if (!(q > 0.0f)) {
-            out_code[i] = 0u;
-        } else if (q >= 255.0f) {
-            out_code[i] = 255u;
-        } else {
-            out_code[i] = (uint8_t)(int)q;
-        }
-    }
-    for (uint32_t i = dim; i < dim_pad; ++i) out_code[i] = 0u;
+    (void)vs_sq8_encode_u8_counted(v, dim, dim_pad, glo, inv_scale, out_code);
 }
 
 static inline int vs_sq8_router_init_ex(vs_sq8_router_t *sr,
@@ -271,10 +329,13 @@ static inline int vs_sq8_router_init_ex(vs_sq8_router_t *sr,
                                         uint32_t rerank_k,
                                         uint8_t use_fwht,
                                         uint64_t rot_seed) {
-    if (!sr || !idx || idx->dim == 0u) return VS_MERIT_ERR_ARG;
-    memset(sr, 0, sizeof(*sr));
+    if (!sr || !idx || idx->dim == 0u || idx->dim > VS_SQ8_MAX_DIM_PAD) return VS_MERIT_ERR_ARG;
     uint32_t dim_rot = use_fwht ? vs_sq8_rot_dim(idx->dim) : idx->dim;
+    if (dim_rot == 0u || dim_rot > VS_SQ8_MAX_DIM_PAD) return VS_MERIT_ERR_ARG;
     uint32_t dim_pad = (dim_rot + 31u) & ~31u;
+    /* Enforce Lean-verified int32 non-overflow bound: dim_pad * 255^2 <= INT32_MAX */
+    if (dim_pad == 0u || dim_pad > VS_SQ8_MAX_DIM_PAD) return VS_MERIT_ERR_ARG;
+    memset(sr, 0, sizeof(*sr));
     size_t cap = idx->capacity > 0u ? (size_t)idx->capacity : 1u;
     sr->codes = (uint8_t *)calloc(cap * (size_t)dim_pad, sizeof(uint8_t));
     if (!sr->codes) return VS_MERIT_ERR_OOM;
@@ -343,12 +404,19 @@ static inline int vs_sq8_router_sync(vs_sq8_router_t *sr, const vs_merit_graph_t
         if (!rot_buf) return VS_MERIT_ERR_OOM;
     }
 
-    /* Compute robust 3.5-sigma global range (in rotated space if use_fwht=1!) */
+    /* Compute robust 3.5-sigma global range (in rotated space if use_fwht=1),
+     * skipping any non-finite (NaN/Inf) coordinates so bad inputs cannot poison calibration! */
     double sum = 0.0, sum2 = 0.0;
     uint64_t cnt = 0u;
+    sr->encoded_coords = 0ULL;
+    sr->saturated_coords = 0ULL;
+    sr->nonfinite_skipped = 0ULL;
     for (uint32_t s = 0u; s < idx->allocated_slots; ++s) {
         if (!idx->live[s]) continue;
         const float *v = vs_merit_vec_ptr(idx, s);
+        for (uint32_t i = 0u; i < sr->dim; ++i) {
+            if (!isfinite(v[i])) ++sr->nonfinite_skipped;
+        }
         const float *src = v;
         if (sr->use_fwht) {
             vs_sq8_fwht_rotate(v, sr->dim, sr->dim_rot, sr->fwht_signs, rot_buf);
@@ -356,18 +424,20 @@ static inline int vs_sq8_router_sync(vs_sq8_router_t *sr, const vs_merit_graph_t
         }
         for (uint32_t i = 0u; i < eff_dim; ++i) {
             double x = (double)src[i];
+            if (!isfinite(x)) continue;
             sum += x;
             sum2 += x * x;
+            ++cnt;
         }
-        cnt += eff_dim;
     }
     if (cnt > 0u) {
         double mean = sum / (double)cnt;
         double var = sum2 / (double)cnt - mean * mean;
-        double sd = var > 1e-12 ? sqrt(var) : 1.0;
+        double sd = (isfinite(var) && var > 1e-12) ? sqrt(var) : 1.0;
+        if (!isfinite(mean)) mean = 0.0;
         sr->glo = (float)(mean - 3.5 * sd);
         double span = 7.0 * sd;
-        sr->inv_scale = span > 1e-12 ? (float)(255.0 / span) : 1.0f;
+        sr->inv_scale = (isfinite(span) && span > 1e-12) ? (float)(255.0 / span) : 1.0f;
     }
     for (uint32_t s = 0u; s < idx->allocated_slots; ++s) {
         if (!idx->live[s]) continue;
@@ -377,10 +447,11 @@ static inline int vs_sq8_router_sync(vs_sq8_router_t *sr, const vs_merit_graph_t
             vs_sq8_fwht_rotate(v, sr->dim, sr->dim_rot, sr->fwht_signs, rot_buf);
             src = rot_buf;
         }
-        vs_sq8_encode_u8(
+        sr->saturated_coords += vs_sq8_encode_u8_counted(
             src, eff_dim, sr->dim_pad,
             sr->glo, sr->inv_scale,
             sr->codes + (size_t)s * (size_t)sr->dim_pad);
+        sr->encoded_coords += (uint64_t)eff_dim;
     }
     free(rot_buf);
     return VS_MERIT_OK;
@@ -416,10 +487,12 @@ static inline int vs_sq8_router_update_slot(vs_sq8_router_t *sr,
             heap_rot = 1;
         }
         vs_sq8_fwht_rotate(v, sr->dim, sr->dim_rot, sr->fwht_signs, rot_buf);
-        vs_sq8_encode_u8(rot_buf, sr->dim_rot, sr->dim_pad, sr->glo, sr->inv_scale, dst);
+        sr->saturated_coords += vs_sq8_encode_u8_counted(rot_buf, sr->dim_rot, sr->dim_pad, sr->glo, sr->inv_scale, dst);
+        sr->encoded_coords += (uint64_t)sr->dim_rot;
         if (heap_rot) free(rot_buf);
     } else {
-        vs_sq8_encode_u8(v, sr->dim, sr->dim_pad, sr->glo, sr->inv_scale, dst);
+        sr->saturated_coords += vs_sq8_encode_u8_counted(v, sr->dim, sr->dim_pad, sr->glo, sr->inv_scale, dst);
+        sr->encoded_coords += (uint64_t)sr->dim;
     }
     return VS_MERIT_OK;
 }
@@ -626,29 +699,42 @@ static inline int vs_sq8_router_search_ctx(const vs_sq8_router_t *sr,
         }
     }
 
-    uint32_t rr_n = sr->rerank_k > 0u ? sr->rerank_k : (k * 4u > 48u ? k * 4u : 48u);
-    if (rr_n > beam_len) rr_n = beam_len;
-    for (uint32_t i = 0u; i < rr_n; ++i) {
-        uint32_t s = beam[i].slot;
-        beam[i].dist = vs_merit_l2_sq(query, vs_merit_vec_ptr(idx, s), dim);
-        ++s_full;
-    }
-    for (uint32_t i = 1u; i < rr_n; ++i) {
-        vs_merit_beam_entry_t key = beam[i];
-        uint32_t j = i;
-        while (j > 0u && key.dist < beam[j - 1u].dist) {
-            beam[j] = beam[j - 1u];
-            --j;
+    uint32_t out_n = 0u;
+    if (sr->rerank_k == VS_SQ8_NO_RERANK) {
+        /* Pure SQ8-only mode: zero FP32 vector reads; return top-k by scaled SQ8 L2^2 */
+        float inv_sq = (sr->inv_scale > 0.0f) ? (1.0f / (sr->inv_scale * sr->inv_scale)) : 1.0f;
+        out_n = beam_len < k ? beam_len : k;
+        for (uint32_t i = 0u; i < out_n; ++i) {
+            uint32_t s = beam[i].slot;
+            results_out[i].ext_id  = idx->ext_ids[s];
+            results_out[i].slot    = s;
+            results_out[i].dist_sq = beam[i].dist * inv_sq;
         }
-        beam[j] = key;
-    }
+    } else {
+        uint32_t rr_n = sr->rerank_k > 0u ? sr->rerank_k : (k * 4u > 48u ? k * 4u : 48u);
+        if (rr_n > beam_len) rr_n = beam_len;
+        for (uint32_t i = 0u; i < rr_n; ++i) {
+            uint32_t s = beam[i].slot;
+            beam[i].dist = vs_merit_l2_sq(query, vs_merit_vec_ptr(idx, s), dim);
+            ++s_full;
+        }
+        for (uint32_t i = 1u; i < rr_n; ++i) {
+            vs_merit_beam_entry_t key = beam[i];
+            uint32_t j = i;
+            while (j > 0u && key.dist < beam[j - 1u].dist) {
+                beam[j] = beam[j - 1u];
+                --j;
+            }
+            beam[j] = key;
+        }
 
-    uint32_t out_n = rr_n < k ? rr_n : k;
-    for (uint32_t i = 0u; i < out_n; ++i) {
-        uint32_t s = beam[i].slot;
-        results_out[i].ext_id  = idx->ext_ids[s];
-        results_out[i].slot    = s;
-        results_out[i].dist_sq = beam[i].dist;
+        out_n = rr_n < k ? rr_n : k;
+        for (uint32_t i = 0u; i < out_n; ++i) {
+            uint32_t s = beam[i].slot;
+            results_out[i].ext_id  = idx->ext_ids[s];
+            results_out[i].slot    = s;
+            results_out[i].dist_sq = beam[i].dist;
+        }
     }
     *count_out = out_n;
     if (stats_out) {
@@ -763,29 +849,42 @@ static inline int vs_sq8_router_search(const vs_sq8_router_t *sr,
     }
 
     /* Final Stage: Exact FP32 Re-Rank ONLY on top rerank_n candidates from SQ8 beam! */
-    uint32_t rr_n = sr->rerank_k > 0u ? sr->rerank_k : (k * 4u > 48u ? k * 4u : 48u);
-    if (rr_n > beam_len) rr_n = beam_len;
-    for (uint32_t i = 0u; i < rr_n; ++i) {
-        uint32_t s = beam[i].slot;
-        beam[i].dist = vs_merit_l2_sq(query, vs_merit_vec_ptr(idx, s), dim);
-        ++s_full;
-    }
-    for (uint32_t i = 1u; i < rr_n; ++i) {
-        vs_merit_beam_entry_t key = beam[i];
-        uint32_t j = i;
-        while (j > 0u && key.dist < beam[j - 1u].dist) {
-            beam[j] = beam[j - 1u];
-            --j;
+    uint32_t out_n = 0u;
+    if (sr->rerank_k == VS_SQ8_NO_RERANK) {
+        /* Pure SQ8-only mode: zero FP32 vector reads; return top-k by scaled SQ8 L2^2 */
+        float inv_sq = (sr->inv_scale > 0.0f) ? (1.0f / (sr->inv_scale * sr->inv_scale)) : 1.0f;
+        out_n = beam_len < k ? beam_len : k;
+        for (uint32_t i = 0u; i < out_n; ++i) {
+            uint32_t s = beam[i].slot;
+            results_out[i].ext_id  = idx->ext_ids[s];
+            results_out[i].slot    = s;
+            results_out[i].dist_sq = beam[i].dist * inv_sq;
         }
-        beam[j] = key;
-    }
+    } else {
+        uint32_t rr_n = sr->rerank_k > 0u ? sr->rerank_k : (k * 4u > 48u ? k * 4u : 48u);
+        if (rr_n > beam_len) rr_n = beam_len;
+        for (uint32_t i = 0u; i < rr_n; ++i) {
+            uint32_t s = beam[i].slot;
+            beam[i].dist = vs_merit_l2_sq(query, vs_merit_vec_ptr(idx, s), dim);
+            ++s_full;
+        }
+        for (uint32_t i = 1u; i < rr_n; ++i) {
+            vs_merit_beam_entry_t key = beam[i];
+            uint32_t j = i;
+            while (j > 0u && key.dist < beam[j - 1u].dist) {
+                beam[j] = beam[j - 1u];
+                --j;
+            }
+            beam[j] = key;
+        }
 
-    uint32_t out_n = rr_n < k ? rr_n : k;
-    for (uint32_t i = 0u; i < out_n; ++i) {
-        uint32_t s = beam[i].slot;
-        results_out[i].ext_id  = idx->ext_ids[s];
-        results_out[i].slot    = s;
-        results_out[i].dist_sq = beam[i].dist;
+        out_n = rr_n < k ? rr_n : k;
+        for (uint32_t i = 0u; i < out_n; ++i) {
+            uint32_t s = beam[i].slot;
+            results_out[i].ext_id  = idx->ext_ids[s];
+            results_out[i].slot    = s;
+            results_out[i].dist_sq = beam[i].dist;
+        }
     }
     *count_out = out_n;
     if (stats_out) {

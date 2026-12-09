@@ -1,6 +1,6 @@
 # veric-systems
 
-**v1.5 — Single-Header, Zero-Dependency C99+SIMD Implementations of 13 SOTA Systems Papers — Formally Backed by 78 Lean 4.36 Theorems, Fixing Silent Bugs Across 11 Original Papers, and Stress-Hardened to Production Scale.**
+**v1.5.2 — Single-Header, Zero-Dependency C99+SIMD Implementations of 13 SOTA Systems Papers — Formally Backed by 78 Lean 4.36 Theorems, Fixing Silent Bugs Across 11 Original Papers, and Red-Team Hardened.**
 
 [![CI](https://github.com/h1neolzr7f/veric-systems/actions/workflows/ci.yml/badge.svg)](https://github.com/h1neolzr7f/veric-systems/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -17,18 +17,24 @@
 
 ---
 
-## Visual Benchmarks & 3-Line Python Quickstart (v1.5 VeriRoute-SQ8)
+## Visual Benchmarks & 3-Line Python Quickstart (v1.5.2 VeriRoute-SQ8)
 
-Zero-dependency dynamic vector search (`4x` SQ8 compression, zero-padding Block-128 FWHT at `768D/1536D`, zero-rebuild ABA-safe in-place deletion, TSan-verified 8-thread lock-free queries):
+Zero-dependency dynamic vector search (`4x` traversal SQ8 code compression with exact `memory_bytes()` accounting & optional pure SQ8-only mode `rerank_k=-1`, zero-padding Block-128 FWHT at `768D/1536D`, ABA-safe in-place deletion, TSan-verified 8-thread lock-free **quiescent read-only** queries, and `-O`-safe `ValueError` FFI validation):
 
 ```python
 from python.veric_ann import VeriRouteIndex  # Auto-compiles C99+AVX2+OpenMP shim on first import!
 
 idx = VeriRouteIndex(dim=768, max_deg=32, use_fwht=True)       # dim_rot == 768 (0% padding waste!)
 slots = idx.add_batch(vectors, ids=range(len(vectors)))        # Works with NumPy float32 or Python lists
-idx.delete(slots[0])                                           # O(1) ABA-safe in-place delete, 0 rebuild
-ids, dists = idx.search_batch(queries, k=10, ef=64)            # Lock-free multi-core OpenMP search
+idx.delete(slots[0])                                           # In-place ABA-safe delete, 0 rebuild
+ids, dists = idx.search_batch(queries, k=10, ef=64)            # Lock-free multi-core READ-ONLY search
+mem = idx.memory_bytes()                                       # Exact FP32 + SQ8 + graph bytes breakdown
 ```
+
+> **Concurrency & Memory Contracts (Explicit Scope)**
+> - **Concurrency**: `vs_sq8_router_search_ctx` / `search_batch` is lock-free for concurrent **readers on a quiescent (immutable) index** (verified 0 data races under 8-thread GCC TSan). Mutating calls (`add`, `delete`, `sync`, `update_slot`, `compact_all`) are **not** concurrent with readers and must be externally serialized.
+> - **Memory**: In default 2-stage mode (`SQ8 traversal + exact FP32 top-R rerank`), `4×` refers to **traversal working-set code compression** (`128 MB` SQ8 codes vs `512 MB` FP32 traversal reads on SIFT-1M), while full FP32 vectors remain resident for exact reranking (`~640 MB + graph metadata` total RAM; exact values exposed via `idx.memory_bytes()`). Pure SQ8-only traversal without FP32 reranking is available via `rerank_k=-1` (`VS_SQ8_NO_RERANK`).
+> - **Red-Team Hardening (`v1.5.2`)**: NaN/Inf-safe global calibration (`isfinite` filtering + `saturation_ratio` drift telemetry), C-boundary enforcement of the Lean int32 non-overflow bound (`VS_SQ8_MAX_DIM_PAD = 32768`), forced small `max_version` wrap-compaction regression tests, and `python3 -O`-safe `ValueError` FFI validation (`tests/test_veriroute_audit.c`, 421 checks under Portable/AVX2/ASan+UBSan).
 
 <p align="center">
   <img src="docs/figures/sift1m_pareto_churn.png" width="96%" alt="SIFT-1M Pareto & 500k In-Place Deletion Churn"/><br/>
@@ -85,13 +91,13 @@ Every bug below is **explicitly reproduced on its exact Lean counterexample** (s
 1. **New Single-Header Quantized Graph Router: `vs_crouting.h` + `lean/CRoutingSQ8Genes.lean` (12 New Zero-Sorry Theorems)**:
    - **Zero-Padding Overlapping Block-128 Orthogonal FWHT (`vs_sq8_rot_dim` / `vs_sq8_fwht_rotate`)**: Preserves exact L2 isometry ($\|Rx - Ry\|_2^2 = \|x - y\|_2^2$, verified across 17 dimensions `1..1536D`) with **zero padding waste** on all multiples of 128 (`256/384/512/768/896/1024/1536/3072D`), smearing LLM outlier channels evenly before 8-bit quantization. Rescues `100x` outlier skew recall from `0.2030 -> 1.0000` (`+79.7 pp`).
    - **4-Way Batched AVX2 Full-8-Bit SQ8 Traversal + Lock-Free Multi-Core Context + Incremental `O(D)` Updates (`vs_sq8_l2sq_u8_4x` / `vs_sq8_router_search_ctx` / `vs_sq8_router_update_slot`)**: Shares query registers across 4 candidate neighbors with 4-ahead software prefetching, streaming `>128`-degree batch flushing, and thread-local read-only `vs_sq8_query_ctx_t` (**verified 0 data races across 8 concurrent threads under ThreadSanitizer `-fsanitize=thread`**). Zero FP32 vector reads during graph traversal, exact FP32 top-`R` re-ranking, and `O(D)` incremental slot updates with zero resync across 50% dynamic deletion churn.
-   - **Official `SIFT-1M` (`1,000,000 × 128-D`, 512 MB FP32 → 128 MB SQ8) + 500,000-Vector In-Place Deletion Churn (AMD EPYC 7B12)**:
-     - Syncs all 1,000,000 SQ8 codes in **`0.20s` (raw) / `0.62s` (FWHT)**; across the `M=32` Pareto frontier (`ef=48..192`), `4x-SQ8 Block-FWHT` delivers **`1.70x–2.05x`** 1-thread speedup over FP32 with **zero Recall@10 loss** (`0.8625` vs `0.8619` at `ef=192`), scaling lock-free to **`28,757–30,202 QPS` on 8 threads** (4 physical cores).
-     - **500,000-Vector (50%) In-Place Deletion Churn**: Deletes 500,000 vectors in-place (`15,264 del/s` at `M=16`; `4,501 del/s` at `M=32`) with **0 stale/deleted IDs returned**, **zero rebuild**, **zero SQ8 resync**, post-churn **`6,497 QPS (1T, 1.84x) / 22,102 QPS (8T)`** (`M=32, ef=96`, `R@10=0.8560` vs FP32 `0.8556`), and 50,000 incremental `O(D)` slot-reuse re-inserts keeping `allocated_slots == 1,000,000` (zero memory growth!).
-     - **1,000,000 × 128-D `15x` Outlier Torture Test**: `veric FWHT-SQ8` holds **`R@10 = 0.6311` (`9,451 QPS 1T / 21,957 QPS 8T`)**, crushing `USearch I8` (`R@10 = 0.5309`, `4,654 QPS 1T`, **`2.03x` faster & `+10.0 pp` higher recall**).
-   - **High-Dim LLM Embeddings (`25k × 896-D` Real `Qwen2.5-0.5B` & `100k × 768-D` Non-Pow2 + P99 Tail Latency)**:
-     - On `25,000 × 896-D` real `Qwen2.5-0.5B` embeddings (`11.7x` real outliers, 1T Xeon): **`8,534 QPS`** (`1.78x` vs FP32, `1.25x` vs static `FAISS HNSWFlat`, `2.14x` vs `USearch F32`) at **exact `R@10 = 0.9790`** (`USearch I8` collapses to `0.8857`).
-     - On `100,000 × 768-D` (`dim_rot == 768`, zero 33% padding to 1024D, `12x` outliers): **`8,818 QPS (1T) / 31,491 QPS (8T)`** at **`R@10 = 0.6712`** (rescuing `+42.1 pp` over unrotated SQ8 `0.2504` and beating per-vector `USearch I8` `0.5915` by `+8.0 pp` while running `1.26x` faster), with **lower tail latency (`P50 = 106 µs, P99 = 202 µs, P99.9 = 256 µs`)** than `FAISS HNSWFlat` (`6,935 QPS 1T`, `P99/P99.9 = 220/271 µs`, higher static multi-layer `R@10 = 0.9909`), `FAISS HNSWSQ` (`7,764 QPS`, `R@10 = 0.8712`), `USearch F32` (`3,587 QPS`, `460/543 µs`), and `USearch I8` (`6,990 QPS`, `227/267 µs`).
+   - **Official `SIFT-1M` (`1,000,000 × 128-D`, 512 MB FP32 traversal → 128 MB SQ8 working-set codes; FP32 vectors retained for exact rerank) + 500,000-Vector In-Place Deletion Churn (AMD EPYC 7B12)**:
+     - Syncs all 1,000,000 SQ8 codes in **`0.20s` (raw) / `0.62s` (FWHT)**; across the `M=32` Pareto frontier (`ef=48..192`), `4x-SQ8 Block-FWHT` delivers **`1.70x–2.05x`** 1-thread speedup over FP32 with **zero Recall@10 loss** (`0.8625` vs `0.8619` at `ef=192`), scaling lock-free (quiescent read-only) to **`28,757–30,202 QPS` on 8 threads** (4 physical cores).
+     - **500,000-Vector (50%) In-Place Deletion Churn**: Deletes 500,000 vectors in-place (`15,264 del/s` at `M=16`; `4,501 del/s` at `M=32`) with **0 stale/deleted IDs returned**, **zero full rebuild**, **zero SQ8 resync**, post-churn **`6,497 QPS (1T, 1.84x) / 22,102 QPS (8T)`** (`M=32, ef=96`, `R@10=0.8560` vs FP32 `0.8556`), and 50,000 incremental `O(D)` slot-reuse re-inserts keeping `allocated_slots == 1,000,000` (zero slot growth; occasional global `vs_merit_compact_all` scan only on explicit version wrap).
+     - **1,000,000 × 128-D `15x` Synthetic Outlier Stress Test**: `veric FWHT-SQ8` holds **`R@10 = 0.6311` (`9,451 QPS 1T / 21,957 QPS 8T`)**, beating `USearch I8` (`R@10 = 0.5309`, `4,654 QPS 1T`, **`2.03x` faster & `+10.0 pp` higher recall** under this test setting).
+   - **Real LLM Embeddings (`25k × 896-D` `Qwen2.5-0.5B`) & Synthetic High-Dim Outlier Stress Test (`100k × 768-D`)**:
+     - On `25,000 × 896-D` **real `Qwen2.5-0.5B` embeddings** (`11.7x` natural outliers, 1T Xeon): **`8,534 QPS`** (`1.78x` vs FP32, `1.25x` vs static `FAISS HNSWFlat`, `2.14x` vs `USearch F32`) at **exact `R@10 = 0.9790`** (`USearch I8` collapses to `0.8857`).
+     - On `100,000 × 768-D` **synthetic Gaussian `12x`-outlier stress test** (`dim_rot == 768`, zero 33% padding to 1024D; NOT real transformer embeddings): **`8,818 QPS (1T) / 31,491 QPS (8T)`** at **`R@10 = 0.6712`** (rescuing `+42.1 pp` over unrotated SQ8 `0.2504` and beating per-vector `USearch I8` `0.5915` by `+8.0 pp` while running `1.26x` faster), with **lower fixed-`ef` tail latency (`P50 = 106 µs, P99 = 202 µs, P99.9 = 256 µs`)** than `FAISS HNSWFlat` (`6,935 QPS 1T`, `P99/P99.9 = 220/271 µs`, higher static multi-layer `R@10 = 0.9909` — note fixed `ef` is not equal-recall Pareto dominance), `FAISS HNSWSQ` (`7,764 QPS`, `R@10 = 0.8712`), `USearch F32` (`3,587 QPS`, `460/543 µs`), and `USearch I8` (`6,990 QPS`, `227/267 µs`).
    - **Strict C99 + C++17 + ASan/UBSan Hardening**: Float-clamped NaN/Inf-safe encoding (zero `float-cast-overflow` UB), `43,107` new assertions across Portable, AVX2, and ASan+UBSan, and clean `g++ -std=c++17 -Wall -Wextra -Werror` umbrella compilation.
 
 ---

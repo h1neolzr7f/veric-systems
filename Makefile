@@ -23,6 +23,8 @@ test-portable: $(BUILD_DIR)
 	./$(BUILD_DIR)/test_merit_portable
 	$(CC) $(CFLAGS) tests/test_crouting.c $(LDFLAGS) -o $(BUILD_DIR)/test_crouting_portable
 	./$(BUILD_DIR)/test_crouting_portable
+	$(CC) $(CFLAGS) tests/test_veriroute_audit.c $(LDFLAGS) -o $(BUILD_DIR)/test_veriroute_audit_portable
+	./$(BUILD_DIR)/test_veriroute_audit_portable
 
 test-simd: $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_simd
@@ -33,6 +35,8 @@ test-simd: $(BUILD_DIR)
 	./$(BUILD_DIR)/test_merit_simd
 	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_crouting.c $(LDFLAGS) -o $(BUILD_DIR)/test_crouting_simd
 	./$(BUILD_DIR)/test_crouting_simd
+	$(CC) $(CFLAGS) $(SIMDFLAGS) tests/test_veriroute_audit.c $(LDFLAGS) -o $(BUILD_DIR)/test_veriroute_audit_simd
+	./$(BUILD_DIR)/test_veriroute_audit_simd
 
 test-asan: $(BUILD_DIR)
 	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_differential_and_bug_repro.c $(LDFLAGS) -o $(BUILD_DIR)/test_asan
@@ -47,6 +51,10 @@ test-asan: $(BUILD_DIR)
 	./$(BUILD_DIR)/test_crouting_asan
 	$(CC) $(ASANFLAGS) tests/test_crouting.c $(LDFLAGS) -o $(BUILD_DIR)/test_crouting_asan_portable
 	./$(BUILD_DIR)/test_crouting_asan_portable
+	$(CC) $(ASANFLAGS) $(SIMDFLAGS) tests/test_veriroute_audit.c $(LDFLAGS) -o $(BUILD_DIR)/test_veriroute_audit_asan
+	./$(BUILD_DIR)/test_veriroute_audit_asan
+	$(CC) $(ASANFLAGS) tests/test_veriroute_audit.c $(LDFLAGS) -o $(BUILD_DIR)/test_veriroute_audit_asan_portable
+	./$(BUILD_DIR)/test_veriroute_audit_asan_portable
 
 test: test-portable test-simd test-asan
 

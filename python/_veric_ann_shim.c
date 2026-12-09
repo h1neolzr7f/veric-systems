@@ -165,6 +165,7 @@ int veric_ann_search_batch(void *ptr,
         for (int64_t qi = 0; qi < (int64_t)nq; ++qi) {
             if (!ok) {
                 counts_out[qi] = 0u;
+#pragma omp atomic write
                 err = -2;
                 continue;
             }
@@ -180,6 +181,7 @@ int veric_ann_search_batch(void *ptr,
                 counts_out[qi] = cnt;
             } else {
                 counts_out[qi] = 0u;
+#pragma omp atomic write
                 err = rc;
             }
         }
@@ -209,4 +211,50 @@ uint32_t veric_ann_allocated_slots(void *ptr) {
 
 uint32_t veric_ann_rot_dim(void *ptr) {
     return ptr ? ((veric_ann_handle_t *)ptr)->router.dim_rot : 0u;
+}
+
+int veric_ann_search_fp32(void *ptr,
+                          const float *query,
+                          uint32_t k,
+                          uint32_t ef_search,
+                          uint64_t *ids_out,
+                          float *dists_out,
+                          uint32_t *count_out) {
+    if (!ptr || !query || !ids_out || !dists_out || !count_out) return -1;
+    veric_ann_handle_t *h = (veric_ann_handle_t *)ptr;
+    vs_merit_result_t *res = (vs_merit_result_t *)malloc((size_t)(k > 0u ? k : 1u) * sizeof(vs_merit_result_t));
+    if (!res) return -2;
+    uint32_t cnt = 0u;
+    int rc = vs_merit_search(&h->graph, query, k, ef_search, res, &cnt);
+    if (rc == VS_MERIT_OK) {
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            ids_out[i] = res[i].ext_id;
+            dists_out[i] = res[i].dist_sq;
+        }
+        *count_out = cnt;
+    }
+    free(res);
+    return rc;
+}
+
+void veric_ann_memory_stats(void *ptr,
+                            uint64_t *fp32_out,
+                            uint64_t *sq8_out,
+                            uint64_t *graph_out,
+                            uint64_t *total_out) {
+    if (!ptr) return;
+    veric_ann_handle_t *h = (veric_ann_handle_t *)ptr;
+    vs_sq8_memory_stats_t m = vs_sq8_router_memory_stats(&h->router, &h->graph);
+    if (fp32_out) *fp32_out = m.fp32_vectors_bytes;
+    if (sq8_out) *sq8_out = m.sq8_codes_bytes;
+    if (graph_out) *graph_out = m.graph_adj_meta_bytes;
+    if (total_out) *total_out = m.total_resident_bytes;
+}
+
+double veric_ann_saturation_ratio(void *ptr) {
+    return ptr ? vs_sq8_router_saturation_ratio(&((veric_ann_handle_t *)ptr)->router) : 0.0;
+}
+
+uint64_t veric_ann_nonfinite_skipped(void *ptr) {
+    return ptr ? ((veric_ann_handle_t *)ptr)->router.nonfinite_skipped : 0ULL;
 }
