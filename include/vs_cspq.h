@@ -76,6 +76,15 @@ typedef struct {
     void *aligned;
 } vs_cspq_aligned_buf_t;
 
+static inline int vs_cspq_checked_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > ((size_t)-1) / a) {
+        if (out) *out = 0u;
+        return 0;
+    }
+    if (out) *out = a * b;
+    return 1;
+}
+
 static inline int vs_cspq_aligned_alloc(vs_cspq_aligned_buf_t *buf, size_t nbytes) {
     buf->raw = NULL;
     buf->aligned = NULL;
@@ -171,15 +180,26 @@ static inline int vs_cspq_init(
     size_t K_pad = (K + 7u) & ~(size_t)7u;
     size_t K_blocks = K_pad / 8u;
 
+    size_t m_sz_bytes = 0u;
+    size_t tiled_floats_check = 0u, tiled_bytes = 0u;
+    size_t norms_floats = 0u, norms_bytes = 0u;
+    if (!vs_cspq_checked_mul_size(M, sizeof(size_t), &m_sz_bytes) ||
+        !vs_cspq_checked_mul_size(D, K_pad, &tiled_floats_check) ||
+        !vs_cspq_checked_mul_size(tiled_floats_check, sizeof(float), &tiled_bytes) ||
+        !vs_cspq_checked_mul_size(M, K_pad, &norms_floats) ||
+        !vs_cspq_checked_mul_size(norms_floats, sizeof(float), &norms_bytes)) {
+        return VS_CSPQ_ERR_OOM;
+    }
+
     cb->D = D;
     cb->M = M;
     cb->K = K;
     cb->K_pad = K_pad;
     cb->K_blocks = K_blocks;
 
-    cb->sub_offsets = (size_t *)malloc(M * sizeof(size_t));
-    cb->sub_dims    = (size_t *)malloc(M * sizeof(size_t));
-    cb->cb_offsets  = (size_t *)malloc(M * sizeof(size_t));
+    cb->sub_offsets = (size_t *)malloc(m_sz_bytes);
+    cb->sub_dims    = (size_t *)malloc(m_sz_bytes);
+    cb->cb_offsets  = (size_t *)malloc(m_sz_bytes);
     if (!cb->sub_offsets || !cb->sub_dims || !cb->cb_offsets) {
         vs_cspq_free(cb);
         return VS_CSPQ_ERR_OOM;
@@ -198,9 +218,9 @@ static inline int vs_cspq_init(
         tiled_floats += K_blocks * dm * 8u;
     }
 
-    if (vs_cspq_aligned_alloc(&cb->buf_tiled, tiled_floats * sizeof(float)) != VS_CSPQ_OK ||
-        vs_cspq_aligned_alloc(&cb->buf_norms, M * K_pad * sizeof(float)) != VS_CSPQ_OK ||
-        vs_cspq_aligned_alloc(&cb->buf_half_norms, M * K_pad * sizeof(float)) != VS_CSPQ_OK) {
+    if (vs_cspq_aligned_alloc(&cb->buf_tiled, tiled_bytes) != VS_CSPQ_OK ||
+        vs_cspq_aligned_alloc(&cb->buf_norms, norms_bytes) != VS_CSPQ_OK ||
+        vs_cspq_aligned_alloc(&cb->buf_half_norms, norms_bytes) != VS_CSPQ_OK) {
         vs_cspq_free(cb);
         return VS_CSPQ_ERR_OOM;
     }
@@ -209,7 +229,7 @@ static inline int vs_cspq_init(
     cb->norms_sq        = (float *)cb->buf_norms.aligned;
     cb->half_norms_sq   = (float *)cb->buf_half_norms.aligned;
 
-    memset(cb->centroids_tiled, 0, tiled_floats * sizeof(float));
+    memset(cb->centroids_tiled, 0, tiled_bytes);
 
     for (size_t m = 0u; m < M; ++m) {
         size_t dm = cb->sub_dims[m];
@@ -257,7 +277,13 @@ static inline int vs_cspq_init_rowmajor(
         if (cb) memset(cb, 0, sizeof(*cb));
         return VS_CSPQ_ERR_ARG;
     }
-    float *tmp = (float *)malloc(K * D * sizeof(float));
+    size_t kd_elems = 0u, kd_bytes = 0u;
+    if (!vs_cspq_checked_mul_size(K, D, &kd_elems) ||
+        !vs_cspq_checked_mul_size(kd_elems, sizeof(float), &kd_bytes)) {
+        memset(cb, 0, sizeof(*cb));
+        return VS_CSPQ_ERR_OOM;
+    }
+    float *tmp = (float *)malloc(kd_bytes);
     if (!tmp) {
         memset(cb, 0, sizeof(*cb));
         return VS_CSPQ_ERR_OOM;
@@ -841,6 +867,7 @@ static inline int vs_cspq_adc_scan_batch_scalar_trusted(
     if (M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut) return VS_CSPQ_ERR_ARG;
     if (N == 0u) return VS_CSPQ_OK;
     if (!codes || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (VS_CSPQ_UNLIKELY(M > ((size_t)-1) / N || M > ((size_t)-1) / K)) return VS_CSPQ_ERR_ARG;
 
     int use_early = (threshold >= 0.0f && isfinite(threshold));
     if (!use_early) {
@@ -901,6 +928,7 @@ static inline int vs_cspq_adc_scan_batch_trusted(
     if (M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut) return VS_CSPQ_ERR_ARG;
     if (N == 0u) return VS_CSPQ_OK;
     if (!codes || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (VS_CSPQ_UNLIKELY(M > ((size_t)-1) / N || M > ((size_t)-1) / K)) return VS_CSPQ_ERR_ARG;
 
     int use_early = (threshold >= 0.0f && isfinite(threshold));
     if (!use_early) {
@@ -1036,6 +1064,7 @@ static inline int vs_cspq_adc_scan_batch(
     if (VS_CSPQ_UNLIKELY(M == 0u || K == 0u || K > VS_CSPQ_MAX_K || !lut)) return VS_CSPQ_ERR_ARG;
     if (VS_CSPQ_UNLIKELY(N == 0u)) return VS_CSPQ_OK;
     if (VS_CSPQ_UNLIKELY(!codes || !out_dists)) return VS_CSPQ_ERR_ARG;
+    if (VS_CSPQ_UNLIKELY(M > ((size_t)-1) / N || M > ((size_t)-1) / K)) return VS_CSPQ_ERR_ARG;
     if (VS_CSPQ_UNLIKELY(K < 256u)) {
         if (VS_CSPQ_UNLIKELY(vs_cspq_validate_codes(codes, N, M, K) != VS_CSPQ_OK)) {
             return VS_CSPQ_ERR_ARG;
@@ -1095,6 +1124,7 @@ static inline int vs_cspq_adc_topk_trusted(
         return VS_CSPQ_OK;
     }
     if (!codes || !out_indices || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (VS_CSPQ_UNLIKELY(M > ((size_t)-1) / N || M > ((size_t)-1) / K)) return VS_CSPQ_ERR_ARG;
 
     size_t k_eff = (topk < N) ? topk : N;
     size_t heap_sz = 0u;
@@ -1277,6 +1307,7 @@ static inline int vs_cspq_adc_topk(
         return VS_CSPQ_OK;
     }
     if (VS_CSPQ_UNLIKELY(!codes || !out_indices || !out_dists)) return VS_CSPQ_ERR_ARG;
+    if (VS_CSPQ_UNLIKELY(M > ((size_t)-1) / N || M > ((size_t)-1) / K)) return VS_CSPQ_ERR_ARG;
     if (VS_CSPQ_UNLIKELY(K < 256u)) {
         if (VS_CSPQ_UNLIKELY(vs_cspq_validate_codes(codes, N, M, K) != VS_CSPQ_OK)) {
             return VS_CSPQ_ERR_ARG;
@@ -1308,6 +1339,7 @@ static inline int vs_cspq_adc_topk_with_stats_trusted(
         return VS_CSPQ_OK;
     }
     if (!codes || !out_indices || !out_dists) return VS_CSPQ_ERR_ARG;
+    if (VS_CSPQ_UNLIKELY(M > ((size_t)-1) / N || M > ((size_t)-1) / K)) return VS_CSPQ_ERR_ARG;
 
     size_t k_eff     = (topk < N) ? topk : N;
     size_t heap_sz   = 0u;

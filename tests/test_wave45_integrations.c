@@ -164,7 +164,30 @@ static void test_cspq_p0_security_and_trusted(void) {
         }
     }
 
-    printf("  [PASS] Egg 3 (vs_cspq.h): K=16 code=255 ASan guard + AVX2 boundary validate + trusted fast path + stats (%llu/%llu evals)\n",
+    /* P2 Hardening: size_t overflow guards in init / init_rowmajor & K==256 N*M checks */
+    {
+        vs_cspq_codebook_t cb_ovf;
+        float dummy_f = 0.0f;
+        uint8_t dummy_u = 0u;
+        size_t dummy_idx = 0u;
+        size_t dummy_cnt = 0u;
+        size_t big_d = ((size_t)-1) / 16u;
+        CHECK(vs_cspq_init(&cb_ovf, big_d, 4u, 256u, &dummy_f) == VS_CSPQ_ERR_OOM,
+              "cspq_init detects D*K_pad*sizeof(float) size_t overflow");
+        CHECK(vs_cspq_init_rowmajor(&cb_ovf, big_d, 4u, 256u, &dummy_f) == VS_CSPQ_ERR_OOM,
+              "cspq_init_rowmajor detects K*D*sizeof(float) size_t overflow");
+        size_t big_n = ((size_t)-1) / 4u;
+        CHECK(vs_cspq_adc_scan_batch(&dummy_u, big_n, 16u, 256u, &dummy_f, VS_CSPQ_NO_EARLY_EXIT, &dummy_f) == VS_CSPQ_ERR_ARG,
+              "cspq_adc_scan_batch checks N*M overflow even when K==256");
+        CHECK(vs_cspq_adc_scan_batch_trusted(&dummy_u, big_n, 16u, 256u, &dummy_f, VS_CSPQ_NO_EARLY_EXIT, &dummy_f) == VS_CSPQ_ERR_ARG,
+              "cspq_adc_scan_batch_trusted checks N*M overflow even when K==256");
+        CHECK(vs_cspq_adc_topk(&dummy_u, big_n, 16u, 256u, &dummy_f, 1u, &dummy_idx, &dummy_f, &dummy_cnt) == VS_CSPQ_ERR_ARG,
+              "cspq_adc_topk checks N*M overflow even when K==256");
+        CHECK(vs_cspq_adc_topk_trusted(&dummy_u, big_n, 16u, 256u, &dummy_f, 1u, &dummy_idx, &dummy_f, &dummy_cnt) == VS_CSPQ_ERR_ARG,
+              "cspq_adc_topk_trusted checks N*M overflow even when K==256");
+    }
+
+    printf("  [PASS] Egg 3 (vs_cspq.h): K=16 code=255 ASan guard + AVX2 boundary validate + P2 overflow guards + trusted fast path + stats (%llu/%llu evals)\n",
            (unsigned long long)stats1.total_subspace_evals,
            (unsigned long long)stats1.max_possible_evals);
 }
@@ -475,6 +498,29 @@ static void test_veridll4_and_synergy4(void) {
         CHECK(vs_veridll4_decode_rho(&v_a, b) == vs_veridll4_decode_rho(&v_avx, b),
               "CRDT merge idempotence exact");
     }
+    /* P2 Hardening: merge exceeding inline overflow cap (>64 buckets) preserves exact state & min_zero_count */
+    {
+        vs_veridll4_t ma, mb;
+        CHECK(vs_veridll4_init(&ma, 8u) == VS_VERIDLL4_OK, "veridll4 merge-ov init a");
+        CHECK(vs_veridll4_init(&mb, 8u) == VS_VERIDLL4_OK, "veridll4 merge-ov init b");
+        /* Inject 80 high-rho overflow entries into mb (bucket 0 stays 0 so min_zeros == 0) */
+        for (uint32_t b = 1u; b <= 80u; ++b) {
+            vs_veridll4_write_nib(&mb, b, 15U);
+            CHECK(vs_veridll4_ov_upsert(&mb, (uint16_t)b, (uint8_t)(20u + (b % 10u))) == VS_VERIDLL4_OK,
+                  "veridll4 seed high-rho overflow bucket");
+        }
+        mb.min_zero_count = mb.num_buckets - 80u;
+        CHECK(vs_veridll4_merge(&ma, &mb) == VS_VERIDLL4_OK, "veridll4 merge >64 overflow entries ok");
+        CHECK(ma.ov_len == 80u && ma.ov_cap >= 80u, "veridll4 merge expanded overflow capacity");
+        CHECK(ma.min_zero_count == ma.num_buckets - 80u, "veridll4 merge min_zero_count exact");
+        for (uint32_t b = 0u; b < ma.num_buckets; ++b) {
+            CHECK(vs_veridll4_decode_rho(&ma, b) == vs_veridll4_decode_rho(&mb, b),
+                  "veridll4 merge >64 overflow rho bit-exact");
+        }
+        vs_veridll4_free(&ma);
+        vs_veridll4_free(&mb);
+    }
+
     vs_veridll4_free(&v_avx);
     vs_veridll4_free(&v_sca);
     vs_veridll4_free(&v_a);
@@ -583,6 +629,7 @@ static void test_exclip_avx2(void) {
     }
 
     vs_exclip_index_t idx;
+    memset(&idx, 0, sizeof(idx));
     CHECK(vs_exclip_index_build(&idx, vecs, N, D, centroids, NLIST, SUB_M, 42ULL) == VS_EXCLIP_OK,
           "exclip build ok");
 
@@ -653,6 +700,101 @@ static void test_exclip_avx2(void) {
     free(vecs);
     printf("  [PASS] Egg 41 (vs_exclip_avx2.h): 128D exact IVF-Flat 0%% false prunes, 0-ULP parity, %.1f%% evals pruned\n",
            prune_pct);
+}
+
+/* =========================================================================
+ * 7b. P0-3 Red-Team Regression (vs_exclip_avx2.h): FP32 Catastrophic
+ *     Cancellation in r_perp / q_perp for Large-Magnitude Subspace Vectors
+ * ========================================================================= */
+
+static void test_exclip_p0_3_cancellation_regression(void) {
+    const uint32_t N     = 64u;
+    const uint32_t D     = 64u;
+    const uint32_t NLIST = 1u;
+    const uint32_t SUB_M = 8u;
+    const float scales[2] = { 1e4f, 1e5f };
+    const float perp_limits[2] = { 1e-2f, 1e-1f };
+    float r_perp_seen[2] = { 0.0f, 0.0f };
+
+    for (int si = 0; si < 2; ++si) {
+        float scale = scales[si];
+        float centroid[64];
+        memset(centroid, 0, sizeof(centroid));
+        float *vecs = (float *)calloc((size_t)N * D, sizeof(float));
+        CHECK(vecs != NULL, "p0-3 vecs alloc");
+
+        uint64_t rng = 0xDEADBEEF1234ULL ^ (uint64_t)(si + 1);
+        float basis4[4][64];
+        for (int b = 0; b < 4; ++b) {
+            float n2 = 0.0f;
+            for (uint32_t d = 0u; d < D; ++d) {
+                basis4[b][d] = rng_gauss_f(&rng);
+                n2 += basis4[b][d] * basis4[b][d];
+            }
+            float inv = 1.0f / sqrtf(n2);
+            for (uint32_t d = 0u; d < D; ++d) basis4[b][d] *= inv;
+        }
+        /* All 64 vectors lie strictly inside span(basis4) at magnitude ~scale
+         * with O(1) intra-cluster spread — prior r2 - par2 yielded r_perp~5.66
+         * and 7-16/64 false prunes! */
+        for (uint32_t i = 0u; i < N; ++i) {
+            float c0 = scale + rng_gauss_f(&rng) * 0.5f;
+            float c1 = rng_gauss_f(&rng) * 0.5f;
+            float c2 = rng_gauss_f(&rng) * 0.5f;
+            float c3 = rng_gauss_f(&rng) * 0.5f;
+            for (uint32_t d = 0u; d < D; ++d) {
+                vecs[(size_t)i * D + d] = c0 * basis4[0][d] + c1 * basis4[1][d] +
+                                          c2 * basis4[2][d] + c3 * basis4[3][d];
+            }
+        }
+
+        vs_exclip_index_t idx;
+        memset(&idx, 0, sizeof(idx));
+        CHECK(vs_exclip_index_build(&idx, vecs, N, D, centroid, NLIST, SUB_M, 77ULL) == VS_EXCLIP_OK,
+              "p0-3 exclip build ok");
+        r_perp_seen[si] = idx.clusters[0].r_perp_max;
+        CHECK(idx.clusters[0].r_perp_max < perp_limits[si],
+              "p0-3 direct residual deflation eliminates catastrophic cancellation in r_perp_max");
+
+        uint32_t false_prunes_avx = 0u;
+        uint32_t false_prunes_sca = 0u;
+        for (uint32_t qi = 0u; qi < N; ++qi) {
+            float q[64];
+            for (uint32_t d = 0u; d < D; ++d) q[d] = vecs[(size_t)qi * D + d] + 5e-4f;
+
+            /* k = 1 exactness check (AVX2 & Scalar vs Flat) */
+            vs_exclip_topk_item_t r_avx[5], r_sca[5], r_flt[5];
+            uint32_t ca = 0u, cs = 0u, cf = 0u;
+            CHECK(vs_exclip_search_topk(&idx, q, 1u, 1u, r_avx, &ca, NULL, 0) == VS_EXCLIP_OK, "p0-3 k=1 avx ok");
+            CHECK(vs_exclip_search_topk(&idx, q, 1u, 1u, r_sca, &cs, NULL, 1) == VS_EXCLIP_OK, "p0-3 k=1 sca ok");
+            CHECK(vs_exclip_search_flat(&idx, q, 1u, 1u, r_flt, &cf, NULL, 0) == VS_EXCLIP_OK, "p0-3 k=1 flt ok");
+            CHECK(ca == 1u && cs == 1u && cf == 1u, "p0-3 k=1 count == 1");
+            if (r_avx[0].id != r_flt[0].id || r_avx[0].dist != r_flt[0].dist) false_prunes_avx++;
+            if (r_sca[0].id != r_flt[0].id || r_sca[0].dist != r_flt[0].dist) false_prunes_sca++;
+            CHECK(r_avx[0].id == r_sca[0].id && r_avx[0].dist == r_sca[0].dist,
+                  "p0-3 k=1 AVX2 vs scalar 0-ULP parity");
+
+            /* k = 5 exactness check (AVX2 & Scalar vs Flat) */
+            CHECK(vs_exclip_search_topk(&idx, q, 1u, 5u, r_avx, &ca, NULL, 0) == VS_EXCLIP_OK, "p0-3 k=5 avx ok");
+            CHECK(vs_exclip_search_topk(&idx, q, 1u, 5u, r_sca, &cs, NULL, 1) == VS_EXCLIP_OK, "p0-3 k=5 sca ok");
+            CHECK(vs_exclip_search_flat(&idx, q, 1u, 5u, r_flt, &cf, NULL, 0) == VS_EXCLIP_OK, "p0-3 k=5 flt ok");
+            CHECK(ca == 5u && cs == 5u && cf == 5u, "p0-3 k=5 count == 5");
+            for (uint32_t k = 0u; k < 5u; ++k) {
+                if (r_avx[k].id != r_flt[k].id) false_prunes_avx++;
+                if (r_sca[k].id != r_flt[k].id) false_prunes_sca++;
+                CHECK(r_avx[k].id == r_sca[k].id && r_avx[k].dist == r_sca[k].dist,
+                      "p0-3 k=5 AVX2 vs scalar 0-ULP parity");
+            }
+        }
+        CHECK(false_prunes_avx == 0u, "p0-3 0/64 false prunes (AVX2)");
+        CHECK(false_prunes_sca == 0u, "p0-3 0/64 false prunes (Scalar)");
+
+        vs_exclip_index_free(&idx);
+        free(vecs);
+    }
+
+    printf("  [PASS] P0-3 (vs_exclip_avx2.h): 0/64 false prunes at 1e4 (r_perp_max=%.2e) & 1e5 (r_perp_max=%.2e)\n",
+           r_perp_seen[0], r_perp_seen[1]);
 }
 
 /* =========================================================================
@@ -920,6 +1062,7 @@ int main(void) {
     test_cuckoo_swar64_fast_fixes();
     test_veridll4_and_synergy4();
     test_exclip_avx2();
+    test_exclip_p0_3_cancellation_regression();
     test_e8q_midrise_and_fwht_synergy();
 
     printf("\nSUMMARY: %llu checks passed, %llu failed.\n",

@@ -645,6 +645,38 @@ static inline vs_veridll4_status_t vs_veridll4_merge(vs_veridll4_t *dst, const v
     }
 
     int32_t new_min = (int32_t)min_rho;
+    uint32_t need_ov = 0U;
+    for (uint32_t b = 0U; b < B; ++b) {
+        if ((int32_t)full[b] - new_min >= 15) {
+            need_ov++;
+        }
+    }
+    if (need_ov > dst->ov_cap) {
+        uint32_t ncap = dst->ov_cap ? dst->ov_cap : VS_VERIDLL4_OVERFLOW_INLINE_CAP;
+        while (ncap < need_ov) {
+            if (ncap > (UINT32_MAX / 2U)) {
+                ncap = need_ov;
+                break;
+            }
+            ncap *= 2U;
+        }
+        size_t alloc_bytes = 0U;
+        if (!vs_veridll4_safe_mul_size((size_t)ncap, sizeof(vs_veridll4_ov_entry_t), &alloc_bytes)) {
+            free(full);
+            return VS_VERIDLL4_ERR_OVERFLOW;
+        }
+        vs_veridll4_ov_entry_t *nb = (vs_veridll4_ov_entry_t *)malloc(alloc_bytes);
+        if (!nb) {
+            free(full);
+            return VS_VERIDLL4_ERR_OOM;
+        }
+        if (dst->ov && dst->ov != dst->ov_inline) {
+            free(dst->ov);
+        }
+        dst->ov     = nb;
+        dst->ov_cap = ncap;
+    }
+
     memset(dst->bytes, 0, (size_t)dst->byte_len);
     dst->ov_len    = 0U;
     dst->min_zeros = new_min;
@@ -657,11 +689,10 @@ static inline vs_veridll4_status_t vs_veridll4_merge(vs_veridll4_t *dst, const v
             mzc++;
         } else if (rel >= 15) {
             vs_veridll4_write_nib(dst, b, 15U);
-            vs_veridll4_status_t st = vs_veridll4_ov_upsert(dst, (uint16_t)b, full[b]);
-            if (st != VS_VERIDLL4_OK) {
-                free(full);
-                return st;
-            }
+            dst->ov[dst->ov_len].bucket = (uint16_t)b;
+            dst->ov[dst->ov_len].rho    = full[b];
+            dst->ov[dst->ov_len].pad    = 0U;
+            dst->ov_len++;
         } else {
             vs_veridll4_write_nib(dst, b, (uint8_t)rel);
         }

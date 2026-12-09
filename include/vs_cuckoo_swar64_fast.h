@@ -201,7 +201,12 @@ static VS_CK64_NOINLINE bool vs_ck64_insert_evict_walk(
     vs_ck64_undo_t stack_undo[512];
     vs_ck64_undo_t *undo = stack_undo;
     if (VS_CK64_UNLIKELY(max_kicks > 512u)) {
-        undo = (vs_ck64_undo_t *)malloc((size_t)max_kicks * sizeof(vs_ck64_undo_t));
+        size_t mk = (size_t)max_kicks;
+        if (VS_CK64_UNLIKELY(mk > SIZE_MAX / sizeof(vs_ck64_undo_t))) {
+            cf->stats.failed_inserts++;
+            return false;
+        }
+        undo = (vs_ck64_undo_t *)malloc(mk * sizeof(vs_ck64_undo_t));
         if (!undo) {
             cf->stats.failed_inserts++;
             return false;

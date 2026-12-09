@@ -337,6 +337,60 @@ static inline float vs_exclip_dot(const float *a, const float *b, uint32_t d) {
 #endif
 }
 
+/* Bit-exact (0-ULP) in-place residual deflation: r[i] = fmaf(-p, b[i], r[i]).
+ * Eliminates FP32 catastrophic cancellation when computing ||r_perp||_2 for
+ * large-magnitude vectors lying near or inside span(basis). */
+static inline void vs_exclip_axpy_neg_scalar(float *r, const float *b, float p, uint32_t d) {
+    if (r == NULL || b == NULL || d == 0u) return;
+    for (uint32_t i = 0u; i < d; ++i) {
+        r[i] = fmaf(-p, b[i], r[i]);
+    }
+}
+
+#if VS_EXCLIP_HAS_AVX2
+static inline void vs_exclip_axpy_neg_avx2(float *r, const float *b, float p, uint32_t d) {
+    if (VS_EXCLIP_UNLIKELY(r == NULL || b == NULL || d == 0u)) return;
+    __m256 vp = _mm256_set1_ps(p);
+    uint32_t i = 0u;
+    for (; i + 16u <= d; i += 16u) {
+        __m256 r0 = _mm256_loadu_ps(r + i);
+        __m256 r1 = _mm256_loadu_ps(r + i + 8u);
+        __m256 b0 = _mm256_loadu_ps(b + i);
+        __m256 b1 = _mm256_loadu_ps(b + i + 8u);
+        _mm256_storeu_ps(r + i,      _mm256_fnmadd_ps(vp, b0, r0));
+        _mm256_storeu_ps(r + i + 8u, _mm256_fnmadd_ps(vp, b1, r1));
+    }
+    for (; i + 8u <= d; i += 8u) {
+        __m256 r0 = _mm256_loadu_ps(r + i);
+        __m256 b0 = _mm256_loadu_ps(b + i);
+        _mm256_storeu_ps(r + i, _mm256_fnmadd_ps(vp, b0, r0));
+    }
+    for (; i < d; ++i) {
+        r[i] = fmaf(-p, b[i], r[i]);
+    }
+}
+#endif
+
+static inline void vs_exclip_axpy_neg(float *r, const float *b, float p, uint32_t d) {
+#if VS_EXCLIP_HAS_AVX2
+    vs_exclip_axpy_neg_avx2(r, b, p, d);
+#else
+    vs_exclip_axpy_neg_scalar(r, b, p, d);
+#endif
+}
+
+/* Scale-aware conservative pruning threshold that absorbs tiny FP32 ULP drift
+ * in projection/norm arithmetic (proportional to ||q - c|| + r_max) without
+ * weakening pruning power on normal-scale embeddings. */
+static inline float vs_exclip_slack_thresh(float max_dist, float norm_eps) {
+    if (!isfinite(max_dist) || max_dist < 0.0f) return (float)INFINITY;
+    float base = max_dist * 1.00001f + 1e-5f;
+    float r    = sqrtf(max_dist) + norm_eps;
+    float s    = r * r;
+    float out  = (s > base) ? s : base;
+    return isfinite(out) ? out : (float)INFINITY;
+}
+
 static inline void vs_exclip_block_lb8_scalar(
     const float *q_par, float q_perp, uint32_t sub_m,
     const float *bp, const float *bperp, float out_lb[8]
@@ -627,11 +681,13 @@ static inline vs_exclip_status_t vs_exclip_build_cluster_subspace(
         float r2 = vs_exclip_dot(r, r, dim);
         float par2 = 0.0f;
         for (uint32_t m = 0u; m < sub_m; ++m) {
-            float p = vs_exclip_dot(r, cl->basis + (size_t)m * dim, dim);
+            const float *bm = cl->basis + (size_t)m * dim;
+            float p = vs_exclip_dot(r, bm, dim);
             cl->soa_par[((size_t)blk * sub_m + m) * 8u + lane] = p;
             par2 += p * p;
+            vs_exclip_axpy_neg(r, bm, p, dim);
         }
-        float perp2 = r2 - par2;
+        float perp2 = vs_exclip_dot(r, r, dim);
         if (!(perp2 > 0.0f) || !isfinite(perp2)) perp2 = 0.0f;
         float r_nrm    = sqrtf(r2);
         float par_nrm  = sqrtf(par2);
@@ -821,28 +877,38 @@ static inline void vs_exclip_scan_cluster(
     float max_dist   = (*hsz == k) ? heap[0].dist : (float)INFINITY;
     float qc_d       = sqrtf(qc_d2);
     int finite_norms = isfinite(qc_d2) && isfinite(cl->r_max);
+    float norm_eps   = finite_norms ? (1e-5f * (qc_d + cl->r_max)) : 0.0f;
 
     /* Stage 1: Exact O(1) Full-Radius InterCP */
     if (*hsz == k && finite_norms && isfinite(max_dist)) {
         float gap = qc_d - cl->r_max;
-        float slack_thresh = max_dist * 1.00001f + 1e-5f;
+        float slack_thresh = vs_exclip_slack_thresh(max_dist, norm_eps);
         if (gap > 0.0f && gap * gap > slack_thresh) {
             if (stats != NULL) stats->inter_pruned++;
             return;
         }
     }
 
-    /* Project residual r_q = q - centroid onto orthonormal basis P */
+    /* Project residual r_q = q - centroid onto orthonormal basis P and deflate
+     * in-place so q_perp = ||r_q - P(r_q)||_2 has ZERO catastrophic cancellation. */
     for (uint32_t j = 0u; j < dim; ++j) scratch_rq[j] = q[j] - centroid[j];
     float q_par2 = 0.0f;
     for (uint32_t m = 0u; m < sub_m; ++m) {
+        const float *bm = cl->basis + (size_t)m * dim;
         float p = force_scalar
-            ? vs_exclip_dot_scalar(scratch_rq, cl->basis + (size_t)m * dim, dim)
-            : vs_exclip_dot(scratch_rq, cl->basis + (size_t)m * dim, dim);
+            ? vs_exclip_dot_scalar(scratch_rq, bm, dim)
+            : vs_exclip_dot(scratch_rq, bm, dim);
         scratch_qpar[m] = p;
         q_par2 += p * p;
+        if (force_scalar) {
+            vs_exclip_axpy_neg_scalar(scratch_rq, bm, p, dim);
+        } else {
+            vs_exclip_axpy_neg(scratch_rq, bm, p, dim);
+        }
     }
-    float q_perp2 = qc_d2 - q_par2;
+    float q_perp2 = force_scalar
+        ? vs_exclip_dot_scalar(scratch_rq, scratch_rq, dim)
+        : vs_exclip_dot(scratch_rq, scratch_rq, dim);
     if (!(q_perp2 > 0.0f) || !isfinite(q_perp2)) q_perp2 = 0.0f;
     float q_perp    = sqrtf(q_perp2);
     float q_par_nrm = sqrtf(q_par2);
@@ -851,11 +917,11 @@ static inline void vs_exclip_scan_cluster(
     if (*hsz == k && finite_norms && isfinite(max_dist) &&
         isfinite(q_par_nrm) && isfinite(q_perp) &&
         isfinite(cl->r_par_max) && isfinite(cl->r_perp_max)) {
-        float g_par  = q_par_nrm - cl->r_par_max;
-        float g_perp = q_perp - cl->r_perp_max;
+        float g_par  = q_par_nrm - cl->r_par_max - norm_eps;
+        float g_perp = q_perp - cl->r_perp_max - norm_eps;
         float lb_cluster = (g_par > 0.0f ? g_par * g_par : 0.0f) +
                            (g_perp > 0.0f ? g_perp * g_perp : 0.0f);
-        float slack_thresh = max_dist * 1.00001f + 1e-5f;
+        float slack_thresh = vs_exclip_slack_thresh(max_dist, norm_eps);
         if (lb_cluster > slack_thresh) {
             if (stats != NULL) stats->inter_pruned++;
             return;
@@ -866,7 +932,7 @@ static inline void vs_exclip_scan_cluster(
     uint32_t idx_l = 0u;
     int64_t idx_r_signed = (int64_t)cl->count - 1;
     if (*hsz == k && finite_norms && isfinite(max_dist)) {
-        float r_thresh = sqrtf(max_dist * 1.00001f + 1e-5f);
+        float r_thresh = sqrtf(vs_exclip_slack_thresh(max_dist, norm_eps));
         if (isfinite(r_thresh)) {
             float d_left  = qc_d - r_thresh;
             float d_right = qc_d + r_thresh;
@@ -881,7 +947,7 @@ static inline void vs_exclip_scan_cluster(
     /* Stage 4: SoA-8 Exact Subspace Cauchy-Schwarz Lower-Bound Filter */
     uint32_t blk_l = idx_l >> 3;
     uint32_t blk_r = idx_r >> 3;
-    float thresh   = (*hsz == k && finite_norms) ? (heap[0].dist * 1.00001f + 1e-5f) : (float)INFINITY;
+    float thresh   = (*hsz == k && finite_norms) ? vs_exclip_slack_thresh(heap[0].dist, norm_eps) : (float)INFINITY;
 
 #if VS_EXCLIP_HAS_AVX2
     if (!force_scalar && sub_m <= 64u) {
@@ -920,7 +986,7 @@ static inline void vs_exclip_scan_cluster(
                 if (*hsz < k || vs_exclip_topk_better(d2, cl->ids[idx_v], heap[0].dist, heap[0].id)) {
                     vs_exclip_topk_insert(heap, hsz, k, d2, cl->ids[idx_v]);
                     if (*hsz == k && finite_norms) {
-                        v_thresh = _mm256_set1_ps(heap[0].dist * 1.00001f + 1e-5f);
+                        v_thresh = _mm256_set1_ps(vs_exclip_slack_thresh(heap[0].dist, norm_eps));
                     }
                 }
             }
@@ -959,7 +1025,7 @@ static inline void vs_exclip_scan_cluster(
             if (*hsz < k || vs_exclip_topk_better(d2, cl->ids[idx_v], heap[0].dist, heap[0].id)) {
                 vs_exclip_topk_insert(heap, hsz, k, d2, cl->ids[idx_v]);
                 if (*hsz == k && finite_norms) {
-                    thresh = heap[0].dist * 1.00001f + 1e-5f;
+                    thresh = vs_exclip_slack_thresh(heap[0].dist, norm_eps);
                 }
             }
         }
