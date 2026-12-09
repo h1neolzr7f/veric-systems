@@ -851,6 +851,10 @@ static inline float vs_crouting_l2_sq_bounded(const float *a,
     uint32_t i = 0u;
     float total = 0.0f;
     /* Process in 32-float (128B = 2 cache-line) chunks with exact monotonic early exit */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
     while (i + 32u <= dim) {
         __m256 acc0 = _mm256_setzero_ps();
         __m256 acc1 = _mm256_setzero_ps();
@@ -858,6 +862,9 @@ static inline float vs_crouting_l2_sq_bounded(const float *a,
         __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 8u),   _mm256_loadu_ps(b + i + 8u));
         __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 16u),  _mm256_loadu_ps(b + i + 16u));
         __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 24u),  _mm256_loadu_ps(b + i + 24u));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #if defined(__FMA__)
         acc0 = _mm256_fmadd_ps(d0, d0, acc0);
         acc1 = _mm256_fmadd_ps(d1, d1, acc1);

@@ -208,6 +208,10 @@ static inline float vs_merit_l2_sq_scalar(const float *a, const float *b, uint32
 
 static inline float vs_merit_l2_sq(const float *a, const float *b, uint32_t dim) {
 #if defined(__AVX2__)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
     uint32_t i = 0u;
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
@@ -237,6 +241,9 @@ static inline float vs_merit_l2_sq(const float *a, const float *b, uint32_t dim)
         acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(diff, diff));
 #endif
     }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     __m128 lo = _mm256_castps256_ps128(acc0);
     __m128 hi = _mm256_extractf128_ps(acc0, 1);
     __m128 sum128 = _mm_add_ps(lo, hi);

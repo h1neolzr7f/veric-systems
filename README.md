@@ -2,6 +2,7 @@
 
 **v1.5 — Single-Header, Zero-Dependency C99+SIMD Implementations of 13 SOTA Systems Papers — Formally Backed by 78 Lean 4.36 Theorems, Fixing Silent Bugs Across 11 Original Papers, and Stress-Hardened to Production Scale.**
 
+[![CI](https://github.com/h1neolzr7f/veric-systems/actions/workflows/ci.yml/badge.svg)](https://github.com/h1neolzr7f/veric-systems/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Standard](https://img.shields.io/badge/C-C99%20%2B%20AVX2%2FFMA%2FBMI2-brightgreen.svg)](#)
 [![Lean](https://img.shields.io/badge/Lean-4.36.0%2078%20Zero--Sorry%20Theorems-purple.svg)](lean/VeriCSystemsCore.lean)

@@ -8,7 +8,7 @@ on:
 
 jobs:
   c99-tests:
-    name: C99 Portable, AVX2+FMA+BMI1/2, ASan+UBSan
+    name: C99 Portable, AVX2+FMA+BMI1/2, ASan+UBSan, TSan 8T & Python
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +21,20 @@ jobs:
 
       - name: AddressSanitizer + UndefinedBehaviorSanitizer
         run: make test-asan
+
+      - name: ThreadSanitizer 8-Thread Lock-Free Verification (-fsanitize=thread)
+        run: |
+          gcc -std=c99 -O2 -g -Wall -Wextra -Werror -fsanitize=thread -fno-omit-frame-pointer -Iinclude tests/test_tsan_lockfree.c -lpthread -lm -o build/test_tsan
+          setarch x86_64 -R ./build/test_tsan
+
+      - name: C++17 Header Compatibility (-std=c++17 -Wall -Wextra -Werror)
+        run: |
+          printf '#include "veric_systems.h"\nint main(){return 0;}\n' > build/test_cpp17.cpp
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude build/test_cpp17.cpp -lm -o build/test_cpp17
+          ./build/test_cpp17
+
+      - name: Python 3-Line Wrapper Smoke Test (VeriRouteIndex)
+        run: PYTHONDONTWRITEBYTECODE=1 python3 python/veric_ann.py
 
       - name: Benchmark Smoke Run
         run: make bench
