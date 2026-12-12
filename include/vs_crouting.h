@@ -117,21 +117,24 @@ static inline uint32_t vs_sq8_next_pow2(uint32_t n) {
     return p;
 }
 
-/* Zero-Padding Exact Orthogonal Block-128 Overlapping FWHT (for 768/896/1536/3072D!)
+/* Zero-Padding Exact Orthogonal Block-128 Monarch-Stride FWHT (for 384/768/896/1536/3072D!)
  * + Full Power-of-2 FWHT fallback:
  *   - If dim is a multiple of 128 (e.g. 256, 384, 512, 768, 896, 1024, 1536, 3072):
  *       dim_rot == dim (ZERO padding waste, -14%..-33% RAM & AVX2 bandwidth!).
- *       Applies 2 exact orthogonal passes:
- *         Pass 1: sign1 * v -> disjoint 128-element FWHT blocks
- *         Pass 2: cyclic shift by 64 -> sign2 * tmp -> disjoint 128-element FWHT blocks
- *       Strictly preserves ||Rx - Ry||^2 == ||x - y||^2 while mixing outlier channels across blocks!
+ *       For non-power-of-2 multiples `dim_rot = B * 128` (B >= 3), applies 2 exact orthogonal passes:
+ *         Pass 1: sign1 * v -> disjoint 128-element unscaled FWHT blocks
+ *         Inter-pass: Monarch block-stride transpose Pi(b * 128 + j -> j * B + b)
+ *                     fused with sign2 * 2^-7 (exact IEEE-754 dyadic scale 0.0078125f, 0 ULP rounding)
+ *         Pass 2: disjoint 128-element unscaled FWHT blocks
+ *       Strictly preserves ||Rx - Ry||^2 == ||x - y||^2 while mixing any 1-sparse outlier across
+ *       ALL B blocks for B <= 128 (and 128 distinct blocks for B > 128).
  *   - Otherwise: pads up to next power of 2 >= 32 and runs full FWHT. */
 static inline uint32_t vs_sq8_rot_dim(uint32_t dim) {
     if (dim >= 128u && (dim & 127u) == 0u) return dim;
     return vs_sq8_next_pow2(dim);
 }
 
-static inline void vs_sq8_fwht_inplace_pow2(float *buf, uint32_t n) {
+static inline void vs_sq8_fwht_unscaled_pow2(float *buf, uint32_t n) {
     for (uint32_t len = 1u; len < n; len <<= 1u) {
         uint32_t step = len << 1u;
 #if defined(__AVX2__)
@@ -156,6 +159,10 @@ static inline void vs_sq8_fwht_inplace_pow2(float *buf, uint32_t n) {
             }
         }
     }
+}
+
+static inline void vs_sq8_fwht_inplace_pow2(float *buf, uint32_t n) {
+    vs_sq8_fwht_unscaled_pow2(buf, n);
     float inv_sqrt = 1.0f / sqrtf((float)n);
     for (uint32_t i = 0u; i < n; ++i) buf[i] *= inv_sqrt;
 }
@@ -165,25 +172,83 @@ static inline void vs_sq8_fwht_rotate(const float *v,
                                       uint32_t dim_rot,
                                       const float *signs,
                                       float *out) {
-    /* Fast zero-padding path when dim_rot is NOT a single power of 2 (e.g. 768, 896, 1536) */
+    /* Fast zero-padding path when dim_rot is NOT a single power of 2 (e.g. 384, 768, 896, 1536, 3072) */
     if ((dim_rot & (dim_rot - 1u)) != 0u && (dim_rot & 127u) == 0u) {
-        /* Pass 1: sanitize non-finite coords, apply random signs + disjoint 128-blocks */
-        for (uint32_t i = 0u; i < dim; ++i) {
-            float xi = isfinite(v[i]) ? v[i] : 0.0f;
-            out[i] = xi * signs[i];
+        const uint32_t n_blocks = dim_rot >> 7u;
+        const float inv128 = 0.0078125f; /* Exact IEEE-754 dyadic 2^-7 = (1/sqrt(128))^2 */
+
+        if (dim_rot <= 4096u) {
+            /* L1-resident zero-malloc path (384D..3968D): Pass 1 in stack scratch, then
+             * Monarch block-stride transpose Pi(b*128+j -> j*B+b) fused with sign2 * 2^-7. */
+            float perm_buf[4096];
+            for (uint32_t i = 0u; i < dim; ++i) {
+                float xi = isfinite(v[i]) ? v[i] : 0.0f;
+                perm_buf[i] = xi * signs[i];
+            }
+            for (uint32_t i = dim; i < dim_rot; ++i) perm_buf[i] = 0.0f;
+            for (uint32_t b = 0u; b < dim_rot; b += 128u) {
+                vs_sq8_fwht_unscaled_pow2(perm_buf + b, 128u);
+            }
+            for (uint32_t j = 0u; j < 128u; ++j) {
+                uint32_t row_base = j * n_blocks;
+                for (uint32_t b = 0u; b < n_blocks; ++b) {
+                    uint32_t dst = row_base + b;
+                    out[dst] = perm_buf[(b << 7u) + j] * (signs[dim_rot - 1u - dst] * inv128);
+                }
+            }
+        } else {
+            /* Zero-malloc in-place cycle-following Monarch transpose for dim_rot > 4096
+             * (lock-free; 4 KiB stack bitset up to VS_SQ8_MAX_DIM_PAD, leader-check fallback above). */
+            for (uint32_t i = 0u; i < dim; ++i) {
+                float xi = isfinite(v[i]) ? v[i] : 0.0f;
+                out[i] = xi * signs[i];
+            }
+            for (uint32_t i = dim; i < dim_rot; ++i) out[i] = 0.0f;
+            for (uint32_t b = 0u; b < dim_rot; b += 128u) {
+                vs_sq8_fwht_unscaled_pow2(out + b, 128u);
+            }
+            if (dim_rot <= VS_SQ8_MAX_DIM_PAD) {
+                uint64_t visited[(VS_SQ8_MAX_DIM_PAD + 63u) / 64u];
+                memset(visited, 0, sizeof(visited));
+                for (uint32_t start = 0u; start < dim_rot; ++start) {
+                    if (visited[start >> 6u] & (1ULL << (start & 63u))) continue;
+                    uint32_t cur = start;
+                    float val = out[cur];
+                    for (;;) {
+                        visited[cur >> 6u] |= (1ULL << (cur & 63u));
+                        uint32_t next = ((cur & 127u) * n_blocks) + (cur >> 7u);
+                        float saved = out[next];
+                        out[next] = val;
+                        val = saved;
+                        cur = next;
+                        if (cur == start) break;
+                    }
+                }
+            } else {
+                for (uint32_t start = 0u; start < dim_rot; ++start) {
+                    uint32_t probe = ((start & 127u) * n_blocks) + (start >> 7u);
+                    while (probe > start) {
+                        probe = ((probe & 127u) * n_blocks) + (probe >> 7u);
+                    }
+                    if (probe < start) continue;
+                    uint32_t cur = start;
+                    float val = out[cur];
+                    for (;;) {
+                        uint32_t next = ((cur & 127u) * n_blocks) + (cur >> 7u);
+                        float saved = out[next];
+                        out[next] = val;
+                        val = saved;
+                        cur = next;
+                        if (cur == start) break;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < dim_rot; ++i) {
+                out[i] *= (signs[dim_rot - 1u - i] * inv128);
+            }
         }
-        for (uint32_t i = dim; i < dim_rot; ++i) out[i] = 0.0f;
         for (uint32_t b = 0u; b < dim_rot; b += 128u) {
-            vs_sq8_fwht_inplace_pow2(out + b, 128u);
-        }
-        /* Pass 2: cyclic half-block shift by 64 + reverse-index sign flip + disjoint 128-blocks */
-        float tmp64[64];
-        memcpy(tmp64, out, 64u * sizeof(float));
-        memmove(out, out + 64u, (size_t)(dim_rot - 64u) * sizeof(float));
-        memcpy(out + (dim_rot - 64u), tmp64, 64u * sizeof(float));
-        for (uint32_t i = 0u; i < dim_rot; ++i) out[i] *= signs[dim_rot - 1u - i];
-        for (uint32_t b = 0u; b < dim_rot; b += 128u) {
-            vs_sq8_fwht_inplace_pow2(out + b, 128u);
+            vs_sq8_fwht_unscaled_pow2(out + b, 128u);
         }
         return;
     }
