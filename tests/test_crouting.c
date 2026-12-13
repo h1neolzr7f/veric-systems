@@ -327,8 +327,8 @@ static void run_outlier_poison_suite(void) {
 static void run_edge_and_churn_hardening_suite(void) {
     printf("\n=== Edge-Case, Arbitrary-Dim Isometry, NaN/Inf, High-Deg & Incremental Churn ===\n");
 
-    /* A. Arbitrary-dim exact FWHT L2 isometry across 17 dimensions (1..1536D) */
-    const uint32_t dims[] = {1u, 3u, 7u, 15u, 31u, 32u, 64u, 96u, 127u, 128u, 129u, 255u, 384u, 512u, 768u, 896u, 1536u};
+    /* A. Arbitrary-dim exact FWHT L2 isometry across 19 dimensions (1..6144D) */
+    const uint32_t dims[] = {1u, 3u, 7u, 15u, 31u, 32u, 64u, 96u, 127u, 128u, 129u, 255u, 384u, 512u, 768u, 896u, 1536u, 3072u, 6144u};
     const size_t n_dims = sizeof(dims) / sizeof(dims[0]);
     for (size_t di = 0u; di < n_dims; ++di) {
         uint32_t d = dims[di];
@@ -349,6 +349,30 @@ static void run_edge_and_churn_hardening_suite(void) {
             float d_orig = vs_merit_l2_sq(x, y, d);
             float d_rot  = vs_merit_l2_sq(rx, ry, dr);
             CHECK(fabsf(d_orig - d_rot) / (d_orig + 1.0f) < 1e-4f, "arbitrary-dim FWHT L2 isometry");
+        }
+        /* Non-pow2 Block-128 Monarch-stride mixing & exact dyadic 2^-7 L2 norm check */
+        if ((dr & (dr - 1u)) != 0u && (dr & 127u) == 0u) {
+            uint32_t n_blocks = dr >> 7u;
+            uint32_t probe_coords[3] = {0u, dr / 2u, dr - 1u};
+            for (uint32_t pi = 0u; pi < 3u; ++pi) {
+                memset(x, 0, (size_t)d * sizeof(float));
+                x[probe_coords[pi]] = 1.0f;
+                vs_sq8_fwht_rotate(x, d, dr, signs, rx);
+                uint32_t nz_blocks = 0u;
+                double norm2 = 0.0;
+                for (uint32_t b = 0u; b < n_blocks; ++b) {
+                    int block_hit = 0;
+                    for (uint32_t j = 0u; j < 128u; ++j) {
+                        float v = rx[(size_t)b * 128u + j];
+                        if (v != 0.0f) block_hit = 1;
+                        norm2 += (double)v * (double)v;
+                    }
+                    if (block_hit) ++nz_blocks;
+                }
+                CHECK(nz_blocks == (n_blocks <= 128u ? n_blocks : 128u),
+                      "Monarch block-stride mixes 1-sparse spike across all blocks");
+                CHECK(norm2 == 1.0, "exact dyadic 2^-7 2-pass unit L2 norm");
+            }
         }
         free(signs); free(x); free(y); free(rx); free(ry);
     }
@@ -474,7 +498,7 @@ static void run_edge_and_churn_hardening_suite(void) {
     vs_merit_free(&g);
     free(live_slots);
     free(vecs);
-    printf("  Edge-case, 17-dim FWHT isometry, NaN/Inf, high-deg & 3-cycle incremental churn: PASS\n");
+    printf("  Edge-case, 19-dim FWHT isometry/Monarch-mixing, NaN/Inf, high-deg & 3-cycle incremental churn: PASS\n");
 }
 
 int main(void) {

@@ -432,4 +432,84 @@ theorem sq8_filter_exact_soundness (d_exact d_hat ub eps : Rat)
     exact Rat.not_le.mp hnot
   exact rat_lt_of_lt_of_le h1 herr
 
+/-! =========================================================================
+## GENE 6: Monarch Block-Stride Permutation & Exact Dyadic `2^-7` Scaling
+========================================================================= -/
+
+/-- Monarch block-stride permutation index `Π(b, j) = j * B + b` for `B` blocks of size `128`. -/
+def monarchStride (B b j : Nat) : Nat := j * B + b
+
+/-- `monarchStride` maps `[0, B) × [0, 128)` strictly into `[0, B * 128)`. -/
+theorem monarchStride_lt (B b j : Nat) (hb : b < B) (hj : j < 128) :
+    monarchStride B b j < B * 128 := by
+  unfold monarchStride
+  have h1 : (j + 1) * B ≤ 128 * B := Nat.mul_le_mul_right B hj
+  have h2 : j * B + B = (j + 1) * B := by rw [Nat.add_mul, Nat.one_mul]
+  have h3 : 128 * B = B * 128 := Nat.mul_comm 128 B
+  omega
+
+/-- Left inverse of `monarchStride`: Euclidean division by `B` recovers `(b, j)` uniquely. -/
+theorem monarchStride_left_inv (B b j : Nat) (hb : b < B) :
+    monarchStride B b j % B = b ∧ monarchStride B b j / B = j := by
+  unfold monarchStride
+  constructor
+  · rw [Nat.mul_comm j B, Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
+  · have hpos : 0 < B := Nat.lt_of_le_of_lt (Nat.zero_le b) hb
+    rw [Nat.mul_comm j B, Nat.mul_add_div hpos, Nat.div_eq_of_lt hb, Nat.add_zero]
+
+/-- Right inverse of `monarchStride`: every `k < B * 128` has a unique preimage `(k % B, k / B)`. -/
+theorem monarchStride_right_inv (B k : Nat) (hB : 0 < B) (hk : k < B * 128) :
+    monarchStride B (k % B) (k / B) = k ∧ k % B < B ∧ k / B < 128 := by
+  unfold monarchStride
+  refine ⟨?_, Nat.mod_lt k hB, ?_⟩
+  · rw [Nat.mul_comm (k / B) B, Nat.div_add_mod]
+  · exact Nat.div_lt_of_lt_mul hk
+
+/-- Full-block mixing guarantee: for all `1 ≤ B ≤ 128`, every source block `b₀ < B` sends
+    at least one lane `j < 128` into EVERY destination block `b₁ < B` before Pass 2. -/
+theorem monarchStride_hits_every_block (B b0 b1 : Nat)
+    (hB_lo : 1 ≤ B) (hB_hi : B ≤ 128) (hb0 : b0 < B) (hb1 : b1 < B) :
+    ∃ j : Nat, j < 128 ∧ monarchStride B b0 j / 128 = b1 := by
+  unfold monarchStride
+  cases b1 with
+  | zero =>
+    refine ⟨0, by omega, ?_⟩
+    simp only [Nat.zero_mul, Nat.zero_add]
+    exact Nat.div_eq_of_lt (by omega)
+  | succ k =>
+    let m : Nat := 128 * (k + 1) - b0
+    let j : Nat := (m + B - 1) / B
+    have hpos : 0 < B := by omega
+    have hdm : B * j + (m + B - 1) % B = m + B - 1 := Nat.div_add_mod (m + B - 1) B
+    have hmod_lt : (m + B - 1) % B < B := Nat.mod_lt (m + B - 1) hpos
+    have hmul_comm : j * B = B * j := Nat.mul_comm j B
+    have hlow : 128 * (k + 1) ≤ j * B + b0 := by omega
+    have hhi : j * B + b0 < 128 * (k + 2) := by omega
+    have hj_lt : j < 128 := by
+      have hnum : m + B - 1 < B * 128 := by
+        have hkB : k + 1 ≤ B - 1 := by omega
+        have hstep : 128 * (k + 1) ≤ 128 * (B - 1) := Nat.mul_le_mul_left 128 hkB
+        have hsub : 128 * (B - 1) + 128 = 128 * B := by omega
+        have hcomm : 128 * B = B * 128 := Nat.mul_comm 128 B
+        omega
+      exact Nat.div_lt_of_lt_mul hnum
+    refine ⟨j, hj_lt, ?_⟩
+    have h128 : 0 < (128 : Nat) := by omega
+    have hdm2 := Nat.div_add_mod (j * B + b0) 128
+    have hmod2 := Nat.mod_lt (j * B + b0) h128
+    omega
+
+/-- Counterexample witnessing the 2-block locality wall of cyclic-64 shift at `768D` (`B = 6`):
+    every lane `k < 128` of block `0` lands solely in block `0` or block `5` (`4/6` blocks untouched). -/
+theorem cyclic64_locality_wall_768 (k : Nat) (hk : k < 128) :
+    ((k + 768 - 64) % 768) / 128 = 0 ∨ ((k + 768 - 64) % 768) / 128 = 5 := by
+  omega
+
+/-- Exact dyadic `2^-7` L2-squared scaling identity for 2-pass unscaled Block-128 FWHT:
+    `(128 * 128) * (128⁻¹ * 128⁻¹) = 1`. -/
+theorem two_pass_fwht128_dyadic_scale :
+    ((128 : Rat) * (128 : Rat)) * ((128 : Rat)⁻¹ * (128 : Rat)⁻¹) = 1 := by
+  have h128 : (128 : Rat) * (128 : Rat)⁻¹ = 1 := Rat.mul_inv_cancel (128 : Rat) (by decide)
+  rw [Rat.mul_assoc, ← Rat.mul_assoc (128 : Rat) (128 : Rat)⁻¹, h128, Rat.one_mul, h128]
+
 end Paper2509_00365Genes
