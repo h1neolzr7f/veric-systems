@@ -1,16 +1,16 @@
 # veric-systems
 
-**v1.5.2 — Single-Header, Zero-Dependency C99+SIMD Implementations of 13 SOTA Systems Papers — Formally Backed by 78 Lean 4.36 Theorems, Fixing Silent Bugs Across 11 Original Papers, and Red-Team Hardened.**
+**v1.6.0 — Single-Header, Zero-Dependency C99+SIMD Implementations of 17 SOTA Systems Papers — Formally Backed by 84 Lean 4.36 Theorems (Core Headers #1–12), Fixing Silent Bugs Across 11+ Original Papers, and Red-Team Hardened.**
 
 [![CI](https://github.com/h1neolzr7f/veric-systems/actions/workflows/ci.yml/badge.svg)](https://github.com/h1neolzr7f/veric-systems/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Standard](https://img.shields.io/badge/C-C99%20%2B%20AVX2%2FFMA%2FBMI2-brightgreen.svg)](#)
-[![Lean](https://img.shields.io/badge/Lean-4.36.0%2078%20Zero--Sorry%20Theorems-purple.svg)](lean/VeriCSystemsCore.lean)
-[![Sanitizers](https://img.shields.io/badge/ASan%20%2B%20UBSan-3%2C479%2C197%20Checks%20Pass-success.svg)](tests/test_differential_and_bug_repro.c)
+[![Lean](https://img.shields.io/badge/Lean-4.36.0%2084%20Zero--Sorry%20Theorems-purple.svg)](lean/VeriCSystemsCore.lean)
+[![Sanitizers](https://img.shields.io/badge/ASan%20%2B%20UBSan-3%2C525%2C773%20Checks%20Pass-success.svg)](tests/test_differential_and_bug_repro.c)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24999009.svg)](https://doi.org/10.5281/zenodo.24999009)
 [![HF Space](https://img.shields.io/badge/HuggingFace-Interactive%20Lab-yellow.svg)](https://huggingface.co/spaces/master-is-six/verified-ai-systems-lab)
 
-`veric-systems` packages thirteen state-of-the-art data structures, bit-level systems algorithms, dynamic graph-ANN / quantization kernels, and exact modular scientific kernels (2016–2026) into clean, drop-in, single-header C99 libraries with optional AVX2/FMA/BMI1/BMI2 fast paths and portable C99 fallbacks (C99 & C++17 clean). Every header compiles cleanly under `gcc -std=c99 -O3 -Wall -Wextra -Werror`, passes **3,479,197 differential & adversarial assertions** (`964,366` core + `2,327,046` CS-PQ & SWAR + `144,678` MERIT & RP-Tuning + `43,107` CRouting & 4x-FWHT-SQ8) under **AddressSanitizer + UndefinedBehaviorSanitizer**, and is backed by **78 public zero-dependency Lean 4.36 theorems** (`66` in `VeriCSystemsCore.lean` + `12` in `CRoutingSQ8Genes.lean`; zero `sorry`, zero `bv_decide`, zero `native_decide`) verifying the repaired algebraic invariants, universal `BitVec 64` bit-parallel proofs, CS-PQ distance-rewriting / early-termination soundness, MERIT version-counter ABA/stale-edge rejection, $\alpha$-reachable pruning monotonicity, and zero-padding FWHT-SQ8 distance/orthogonality soundness.
+`veric-systems` packages seventeen state-of-the-art data structures, bit-level systems algorithms, dynamic graph-ANN / quantization kernels, cardinality sketches, caching/streaming codecs, and exact modular scientific kernels (2016–2026) into clean, drop-in, single-header C99 libraries (`17` component headers + umbrella `veric_systems.h` = `18` headers in `include/`) with optional AVX2/FMA/BMI1/BMI2 fast paths and portable C99 fallbacks (C99 & C++17 clean). Every header compiles cleanly under `gcc -std=c99 -O3 -Wall -Wextra -Werror`, passes **3,525,773 differential & adversarial assertions** across 6 test suites (including `test_wave45_integrations.c` and PR #1 Monarch block-stride FWHT regression checks) under **AddressSanitizer + UndefinedBehaviorSanitizer**, and includes **84 public zero-dependency Lean 4.36 theorems** (`66` in `VeriCSystemsCore.lean` + `18` in `CRoutingSQ8Genes.lean`, covering headers #1–12 including PR #1's Monarch block-stride permutation & exact $2^{-7}$ dyadic scaling; zero `sorry`, zero `bv_decide`, zero `native_decide`). Wave 4–5 headers (#13–17) are verified under C99+AVX2/Portable ASan+UBSan+float sanitizers in `tests/test_wave45_integrations.c` (their standalone Lean proofs live in their upstream formalization repos and are not yet mirrored in `lean/`).
 
 > **Scholarly Attribution & Provenance Notice**
 > This repository is an independent open-source C99/SIMD engineering implementation under the Apache-2.0 license. All underlying algorithms belong to their respective original paper authors (listed in full below), and the formal errata & counterexamples that motivated our bug fixes were discovered during the Lean 4 formalizations published by **Google DeepMind `formal-papers`** (under CC BY 4.0 adaptations of the original preprints). No endorsement by or affiliation with the original authors or Google DeepMind is implied.
@@ -46,7 +46,7 @@ mem = idx.memory_bytes()                                       # Exact FP32 + SQ
 
 ## Included Single-Header Libraries (`include/`)
 
-Drop any single header into your project (or `#include "veric_systems.h"` for all twelve headers / thirteen papers):
+Drop any single header into your project (or `#include "veric_systems.h"` for all `17` component headers / `18` total files in `include/`):
 
 | # | Header | Data Structure / Algorithm | Original Paper & Authors |
 |---|---|---|---|
@@ -61,7 +61,14 @@ Drop any single header into your project (or `#include "veric_systems.h"` for al
 | 9 | [`vs_ozaki_crt.h`](include/vs_ozaki_crt.h) | **Ozaki Scheme II Centered CRT & Exact FP64 Dot** — GEMM-amortized INT8 CRT (`M > 2^54`), sharp $K_{\max}$ guard & exact canceling FP64 dot | *Improved Scaling for Fast Mode of Ozaki Scheme II*, [arXiv:2606.29129](https://arxiv.org/abs/2606.29129) (2026) |
 | 10 | [`vs_cspq.h`](include/vs_cspq.h) | **CS-PQ Cache-Friendly SIMD Product Quantization** — sorted-distance rewriting, centroid-parallel AoSoA AVX2 FMA encoding, non-negative LUT & early-exit ADC/Top-$k$ | Y. T. Ma, K. C. Huang, X. K. Jiang, M. L. Wang, X. Yao, R. H. Chen, G. Zhang & Z. L. Shao, *CS-PQ*, [arXiv:2605.25521](https://arxiv.org/abs/2605.25521) (2026) |
 | 11 | [`vs_merit_graph.h`](include/vs_merit_graph.h) | **MERIT Dynamic Graph-ANN + RP-Tuning $\alpha$-Pruner** — 64-bit versioned edges with ABA wrap guard, scoped Prim-MST+$\alpha$-RNG in-place deletion, sorted in-place $\alpha$-pruning (`vs_merit_prune_alpha`) & AVX2+FMA L2 beam search | Z. Wu, J. Jin, P. Cheng, W. Ni, H. Li, L. Chen, J. Yao, J. Song & H. T. Shen, *MERIT*, [arXiv:2607.29173](https://arxiv.org/abs/2607.29173) (2026); T. Zhang, A. Padaki, J. Liang, Z. Ives & E. Waingarten, *Prune, Don't Rebuild*, [arXiv:2602.08097](https://arxiv.org/abs/2602.08097) (2026) |
-| 12 | [`vs_crouting.h`](include/vs_crouting.h) | **4-Way Batched AVX2 SQ8 + Zero-Pad Block-128 FWHT Router & 2-Tier CRouting** — exact orthogonal rotation (`dim_rot == dim` on multiples of 128), full 8-bit zero-cancellation 4x AVX2 traversal, incremental `O(D)` slot sync, & online quantile-calibrated CRouting | Z. Li, S. He et al., *CRouting*, [arXiv:2509.00365](https://arxiv.org/abs/2509.00365) (2025) + Track-B FWHT-SQ8 replacement |
+| 12 | [`vs_crouting.h`](include/vs_crouting.h) | **4-Way Batched AVX2 SQ8 + Monarch Block-128 FWHT Router & 2-Tier CRouting** — exact orthogonal rotation (`dim_rot == dim` on multiples of 128, PR #1 Monarch block-stride + exact $2^{-7}$ dyadic scale), full 8-bit zero-cancellation 4x AVX2 traversal, incremental `O(D)` slot sync, & online quantile-calibrated CRouting | Z. Li, S. He et al., *CRouting*, [arXiv:2509.00365](https://arxiv.org/abs/2509.00365) (2025) + Track-B FWHT-SQ8 + PR #1 Monarch block-stride |
+| 13 | [`vs_cuckoo_swar64_fast.h`](include/vs_cuckoo_swar64_fast.h) | **Power-of-Two 64-Bit Packed SWAR Cuckoo Filter** — 4×16-bit packed lanes with borrow-free 5-op zero mask & atomic kick-rollback (`lost_on_fail == 0`) | Wave 4 integration (`vericuckoo-swar-livelock-refutation`) |
+| 14 | [`vs_s3fifo_stream.h`](include/vs_s3fifo_stream.h) | **S3-FIFO Cache + Bounded Ring Stream + Columnar DoD/ZigZag/LEB128 Codec** — O(1) backward-shift hash-indexed S3-FIFO/LRU, zero-drop/drop-oldest ring conservation, & optional AVX2 residual codec | Wave 2 integration (`verified-s3fifo-veristream-c99`) |
+| 15 | [`vs_veridll4.h`](include/vs_veridll4.h) | **VeriDLL4-AVX2 4-Bit Cardinality Sketch** — shared-exponent 4-bit buckets with exact overflow sentinel, CRDT join-semilattice merge, AVX2 8-wide hashing, & Synergy #4 Cuckoo power-of-two sizing | Wave 5 integration (`veridll4-avx2-dynamicloglog-refutation`) |
+| 16 | [`vs_exclip_avx2.h`](include/vs_exclip_avx2.h) | **ExCLIP-AVX2 Exact Subspace Cauchy-Schwarz IVF-Flat Pruner** — 4-stage exact pruning with FP64-safe `r_perp` guard, zero false prunes (recommended for 64D–256D / clustered embeddings) | Wave 5 integration (`exclip-avx2-ivf-refutation`) |
+| 17 | [`vs_e8q_midrise_avx2.h`](include/vs_e8q_midrise_avx2.h) | **E8Q Mid-Rise One's-Complement FastScan + Orthogonal FWHT** — eliminates AVX2 `VPSIGNB INT8_MIN` sign-flip via uint8 `[0,255]` + `VPXOR`/`VPAVGB` fusion + in-header orthogonal block FWHT | Wave 4 integration (`e8q-midrise-vpxor-avx2`) |
+
+> **v1.6.0 Verification Scope Note**: Headers #1–12 are covered by both `lean/` (84 zero-sorry Lean 4.36 theorems) and `bench/bench_all.c`. Headers #13–17 (Wave 4–5 integrations) are covered by `tests/test_wave45_integrations.c` under Portable C99, AVX2+FMA, and ASan+UBSan+float sanitizers (`make test-asan`); integrating their formal Lean modules and microbenchmarks into `lean/` and `bench/bench_all.c` is tracked as follow-up work.
 
 ---
 
@@ -143,26 +150,31 @@ Stress-tested at 1M–2M scale to eliminate real-world production traps:
 
 ## Benchmarks (Measured Live on Intel Core i5-8350U, GCC 13.3 `-O3`)
 
-Reproduce on your hardware via `make bench` (AVX2 + BMI2 + POPCNT) and `make bench-portable` (strict portable C99):
+Reproduce on your hardware via `make bench` (AVX2 + BMI2 + POPCNT) and `make bench-portable` (strict portable C99; covers core headers #1–12):
 
-| Kernel | AVX2 + BMI2 | Portable C99 | Baseline | SIMD Speedup |
+> **Baseline & Measurement Scope Notice (Anti-Goodhart Disclosure)**
+> - The `Baseline` column in `bench/bench_all.c` uses **simple reference baselines** (linear scan, `qsort`, binary search, Wegner loop, scalar CRT, branchy UTF-8 without an ASCII fast path, brute-force L2 scan) to measure algorithmic/SIMD lift within a single self-contained C file — **NOT** tuned SOTA C++ libraries (`std::sort`/pdqsort, PTHash, BLAS `ddot`, or hardware `__builtin_popcountll` on single words).
+> - Numbers below are single-run point estimates on one CPU (no multi-trial CI JSON archived in-repo).
+> - Note two honest small-buffer inversions where Portable C99 beats AVX2+BMI2 in this microbenchmark: **`O(sqrt(n))` LSD Radix Sort** (`18.65` vs `20.99 M keys/s` on 500k pairs) and **FWHT 4x-SQ8 Router** at tiny `8k × 512-D` scale (`7.92` vs `8.40 k QPS`; AVX2 wins at production `1M × 128-D` and `100k × 768-D` scales). Likewise, Portable C99 UTF-8 lookup (`0.20 GB/s`) is slower than the branchy scalar baseline (`0.25 GB/s`); the speedup comes strictly from the AVX2 `vpshufb` + ASCII fast path (`8.02 GB/s`).
+
+| Kernel | AVX2 + BMI2 | Portable C99 | Reference Baseline (Naive) | vs. Naive Ref |
 |---|---:|---:|---:|---:|
-| **1. PairedBiRank16 `rank1`** (10M bits, 2M queries) | **39.6 M/s** (25.2 ns) | 25.5 M/s (39.3 ns) | 0.02 M/s (linear scan) | **2,004x** |
-| **2. $O(\sqrt{n})$ LSD Radix Sort** (500k `kv64` pairs) | **18.65 M keys/s** | 20.99 M keys/s | 5.13 M keys/s (`qsort`) | **3.64x** |
-| **3. PtrHash MPHF + CacheLineEF** (100k keys, 5M lookups) | **50.4 M/s** (19.9 ns) | 26.1 M/s (38.3 ns) | 6.9 M/s (binary search) | **7.27x** |
+| **1. PairedBiRank16 `rank1`** (10M bits, 2M queries) | **39.6 M/s** (25.2 ns) | 25.5 M/s (39.3 ns) | 0.02 M/s ($O(N)$ linear scan) | **2,004x** *(vs linear)* |
+| **2. $O(\sqrt{n})$ LSD Radix Sort** (500k `kv64` pairs) | 18.65 M keys/s | **20.99 M keys/s** | 5.13 M keys/s (`qsort` callback) | **3.64x** *(Port: 4.09x)* |
+| **3. PtrHash MPHF + CacheLineEF** (100k keys, 5M lookups) | **50.4 M/s** (19.9 ns) | 26.1 M/s (38.3 ns) | 6.9 M/s (binary search) | **7.27x** *(vs bsearch)* |
 | **4. 3-Wise Binary Fuse 8-bit** (100k keys, 10M queries) | **143.9 M/s** (6.9 ns) | 122.7 M/s (8.2 ns) | 9.83 bits/key (`uint8_t`) | compact `table8` |
 | **5. Windowed Cuckoo SWAR** (prime `W = 70,001`, 5M queries) | **108.5 M/s** (9.2 ns) | 105.0 M/s (9.5 ns) | arbitrary non-$2^k$ `W` | SWAR 4-slot |
-| **6. SFVInt Bulk LEB128 Decode** (2M mixed 1–4B varints) | **168.6 M ints/s** | 90.0 M ints/s | 134.9 M ints/s (basic) | **1.25x** |
-| **7. Harley-Seal Popcount** (4 MiB × 200 reps) | **19.29 GB/s** | 9.10 GB/s | 1.10 GB/s (Wegner) | **17.5x** |
-| **8. SIMD Lookup UTF-8** (4 MiB mixed ASCII+CJK+Emoji) | **8.02 GB/s** | 0.20 GB/s | 0.25 GB/s (branchy) | **32.58x** |
-| **9. Ozaki-II 8-Mod CRT Dot** ($K=65{,}536$, $M > 2^{54}$) | **2.73 GOPS (FP64)** | 0.26 GOPS (FP64) | 0.008 GOPS (scalar CRT) | **334.4x** |
+| **6. SFVInt Bulk LEB128 Decode** (2M mixed 1–4B varints) | **168.6 M ints/s** | 90.0 M ints/s | 134.9 M ints/s (basic scalar) | **1.25x** |
+| **7. Harley-Seal Popcount** (4 MiB × 200 reps) | **19.29 GB/s** | 9.10 GB/s | 1.10 GB/s (Wegner loop) | **17.5x** *(vs Wegner)* |
+| **8. SIMD Lookup UTF-8** (4 MiB mixed ASCII+CJK+Emoji) | **8.02 GB/s** | 0.20 GB/s | 0.25 GB/s (branchy, no ASCII fast-path) | **32.58x** *(AVX2 only)* |
+| **9. Ozaki-II 8-Mod CRT Dot** ($K=65{,}536$, $M > 2^{54}$) | **2.73 GOPS (FP64)** | 0.26 GOPS (FP64) | 0.008 GOPS (synthetic scalar CRT) | **334.4x** *(vs scalar CRT)* |
 | **10a. CS-PQ Encode** (100k × 128-D, $M=16, K=256$) | **0.525 M vec/s** | 0.043 M vec/s | 0.061 M vec/s (naive / NumPy) | **8.57x** |
 | **10b. CS-PQ ADC Scan (full)** (100k × $M=16$) | **197.1 M vec/s** | 124.0 M vec/s | 105.2 M vec/s (C99) / 9.7 (NumPy) | **1.87x** (20.3x NP) |
 | **10c. CS-PQ ADC Top-10 Pruned** (100k × $M=16$) | **155.1 M vec/s** | 120.9 M vec/s | 105.2 M vec/s (full scan) | **1.48x** (16.0x NP) |
 | **11a. MERIT In-Place Delete** (5k / 20k × 32-D) | **29.1 k del/s** | 21.2 k del/s | 1.04 s / 1.63 s full rebuild | **6.09x** (6.90x port) |
 | **11b. RP-Tuning In-Place $\alpha$-Prune** (`1.35 -> 1.05`, $M=20$) | **23.6 ms** | 39.1 ms | 1,043.8 ms / 1,628.5 ms rebuild | **44.3x** (41.6x port) |
 | **11c. MERIT Beam Search Top-10** (15k live × 32-D, `ef=96`) | **24.67 k QPS** | 23.95 k QPS | 3.67 k / 3.98 k QPS (brute-force) | **6.72x** (6.02x port) |
-| **12. FWHT 4x-SQ8 Router** (8k × 512-D, 10x outlier) | **7.92 k QPS** | 8.40 k QPS | 4.43 k / 2.16 k QPS (FP32 MERIT) | **1.79x** (3.89x port) |
+| **12. FWHT 4x-SQ8 Router** (8k × 512-D, 10x outlier) | 7.92 k QPS | **8.40 k QPS** | 4.43 k / 2.16 k QPS (FP32 MERIT) | **1.79x** *(Port: 3.89x)* |
 
 ---
 
